@@ -46,10 +46,26 @@ const envSchema = z.object({
   LLM_ENABLED: booleanString.optional(),
   LLM_BASE_URL: z.string().url().default("https://opencode.ai/inference/go/openai/v1"),
   LLM_API_KEY: z.string().optional(),
-  LLM_MODEL: z.string().trim().min(1).max(120).default("deepseek-v4.1-flash"),
+  LLM_MODEL: z
+    .string()
+    .trim()
+    .max(120)
+    .optional()
+    .transform((value) => (value === undefined || value === "" ? "deepseek-v4.1-flash" : value)),
+  LLM_FALLBACK_MODEL: z
+    .string()
+    .trim()
+    .max(120)
+    .optional()
+    .transform((value) => (value === undefined || value === "" ? null : value)),
   LLM_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(4000),
   LLM_MIN_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.7),
   LLM_USER_AGENT: z.string().trim().min(1).max(120).default("dellivery-ndr-rescue/1.0"),
+  EXA_API_KEY: z.string().trim().optional(),
+  REALITY_CHECK_ENABLED: booleanString.default(true),
+  REALITY_LIVE_ENABLED: booleanString.optional(),
+  REALITY_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).default(3500),
+  REALITY_CACHE_TTL_MS: z.coerce.number().int().min(1000).max(86_400_000).default(900_000),
   VOICE_CALLS_ENABLED: booleanString.default(false),
   TWILIO_ACCOUNT_SID: z.string().trim().optional(),
   TWILIO_AUTH_TOKEN: z.string().optional(),
@@ -97,9 +113,15 @@ export interface AppConfig {
   readonly llmBaseUrl: string;
   readonly llmApiKey: string | null;
   readonly llmModel: string;
+  readonly llmFallbackModel: string | null;
   readonly llmTimeoutMs: number;
   readonly llmMinConfidence: number;
   readonly llmUserAgent: string;
+  readonly exaApiKey: string | null;
+  readonly realityCheckEnabled: boolean;
+  readonly realityLiveEnabled: boolean;
+  readonly realityTimeoutMs: number;
+  readonly realityCacheTtlMs: number;
   readonly voiceCallsEnabled: boolean;
   readonly twilioAccountSid: string;
   readonly twilioAuthToken: string;
@@ -160,6 +182,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     }
   }
   const llmApiKey = (value.LLM_API_KEY ?? "").trim();
+  const exaApiKey = (value.EXA_API_KEY ?? "").trim();
   return {
     nodeEnv: value.NODE_ENV,
     port: value.PORT,
@@ -190,9 +213,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     llmBaseUrl: value.LLM_BASE_URL.replace(/\/+$/, ""),
     llmApiKey: llmApiKey === "" ? null : llmApiKey,
     llmModel: value.LLM_MODEL,
+    llmFallbackModel:
+      value.LLM_FALLBACK_MODEL === null || value.LLM_FALLBACK_MODEL === value.LLM_MODEL
+        ? null
+        : value.LLM_FALLBACK_MODEL,
     llmTimeoutMs: value.LLM_TIMEOUT_MS,
     llmMinConfidence: value.LLM_MIN_CONFIDENCE,
     llmUserAgent: value.LLM_USER_AGENT,
+    exaApiKey: exaApiKey === "" ? null : exaApiKey,
+    realityCheckEnabled: value.REALITY_CHECK_ENABLED,
+    realityLiveEnabled: value.REALITY_LIVE_ENABLED ?? exaApiKey !== "",
+    realityTimeoutMs: value.REALITY_TIMEOUT_MS,
+    realityCacheTtlMs: value.REALITY_CACHE_TTL_MS,
     voiceCallsEnabled: value.VOICE_CALLS_ENABLED,
     twilioAccountSid: value.TWILIO_ACCOUNT_SID ?? "",
     twilioAuthToken: value.TWILIO_AUTH_TOKEN ?? "",

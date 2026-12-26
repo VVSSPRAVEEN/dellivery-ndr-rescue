@@ -182,6 +182,9 @@ export function formatEventType(eventType: string): string {
     voice_call: "Voice follow-up called",
     voice_call_failed: "Voice follow-up failed",
     voice_call_skipped: "Voice follow-up skipped",
+    llm_interpretation: "LLM interpretation",
+    assistant_unavailable: "Assistant unavailable",
+    delivery_reality_checked: "Delivery reality checked",
     llm_fallback: "LLM fallback used",
     llm_failed: "LLM fallback failed",
   };

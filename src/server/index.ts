@@ -2,8 +2,10 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { ConversationService } from "./conversation.js";
 import { createPool, migrate, waitForDatabase } from "./db.js";
+import { loadEnvFileIfPresent } from "./env.js";
 import { buildSemanticInterpreter } from "./llm.js";
 import { NdrPoller } from "./ndr-poller.js";
+import { buildRealityChecker } from "./reality.js";
 import { Scheduler } from "./scheduler.js";
 import { Store } from "./store.js";
 import { TmsClient } from "./tms.js";
@@ -11,6 +13,7 @@ import { buildVoiceCaller } from "./voice.js";
 import { Writeback } from "./writeback.js";
 
 async function main(): Promise<void> {
+  loadEnvFileIfPresent();
   const config = loadConfig();
   const pool = createPool(config.databaseUrl);
   await waitForDatabase(pool);
@@ -26,7 +29,8 @@ async function main(): Promise<void> {
   const writeback = new Writeback(store, tms);
   const semantic = buildSemanticInterpreter(config);
   const voice = buildVoiceCaller(config);
-  const conversations = new ConversationService(store, tms, writeback, config, semantic, voice);
+  const reality = buildRealityChecker(config);
+  const conversations = new ConversationService(store, tms, writeback, config, semantic, voice, reality);
   const scheduler = new Scheduler(store, conversations, config.schedulerIntervalMs);
   const app = await buildApp({ config, store, tms, conversations });
   try {
@@ -47,9 +51,28 @@ async function main(): Promise<void> {
   }
   if (semantic !== null) {
     app.log.info(
-      { llmModel: config.llmModel, llmBaseUrl: config.llmBaseUrl },
-      "LLM semantic fallback enabled",
+      {
+        llmModel: config.llmModel,
+        llmFallbackModel: config.llmFallbackModel,
+        llmBaseUrl: config.llmBaseUrl,
+      },
+      "LLM semantic interpreter enabled",
     );
+  } else {
+    app.log.warn("LLM semantic interpreter is not configured; customer messages will fail closed");
+  }
+  if (config.realityCheckEnabled) {
+    app.log.info(
+      {
+        realityLiveEnabled: config.realityLiveEnabled,
+        exaConfigured: config.exaApiKey !== null,
+        realityTimeoutMs: config.realityTimeoutMs,
+        realityCacheTtlMs: config.realityCacheTtlMs,
+      },
+      "Delivery reality checks enabled",
+    );
+  } else {
+    app.log.warn("Delivery reality checks are disabled by configuration");
   }
   if (voice !== null) {
     app.log.info(

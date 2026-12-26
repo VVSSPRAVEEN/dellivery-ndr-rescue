@@ -11,18 +11,18 @@ This document is the working synthesis the brief asks for in `docs/discovery.md`
 **What is built and working in this repository**
 
 - TMS ingestion through paginated polling with per-AWB deduplication (`src/server/ndr-poller.ts`, `src/server/store.ts`).
-- A deterministic multilingual chat agent for English, Hindi/Hinglish and Tamil, with a gated, privacy-scrubbed LLM fallback only for `unknown` messages (`src/server/conversation.ts`, `src/server/nlu.ts`, `src/server/llm.ts`, `src/server/templates.ts`).
+- A multilingual, LLM-only semantic chat agent for English, Hindi/Hinglish and Tamil with privacy-scrubbed prompts, fail-closed ops handoff, and India holiday/festival/strike/weather reality checks before retry confirmation and TMS writes (`src/server/conversation.ts`, `src/server/understanding.ts`, `src/server/llm.ts`, `src/server/reality.ts`, `src/server/templates.ts`).
 - Idempotent, verified TMS write-back with leases, conflict reconciliation, exponential backoff and background recovery (`src/server/writeback.ts`, `src/server/scheduler.ts`, `src/server/store.ts`).
 - An ops console with role-based sessions, filters, conversation timeline, human takeover/release, and metrics (`src/server/app.ts`, `src/server/views.ts`, `src/web/`).
-- Safety controls: deterministic no-promise behaviour, PII firewall before LLM calls, phone masking, RBAC/data minimisation, permanent opt-out handling.
+- Safety controls: controller-enforced no-promise behaviour, PII scrubber before LLM calls, phone masking, RBAC/data minimisation, fail-closed interpreter handling, permanent opt-out handling and fail-open reality checks.
 - Optional bonus paths: pincode serviceability check, Tamil/Hindi-script replies, and an opt-in Twilio voice follow-up after an unanswered reminder (`src/server/voice.ts`).
-- Tests: 8 Vitest files, 52 tests passing; TypeScript checks pass for server and web. A 3-row Postgres eval smoke passed 3/3 with the new voice/metrics schema.
+- Tests: 11 Vitest files, 98 tests passing; TypeScript checks pass for server and web. The earlier 3-row Postgres eval smoke passed 3/3 with the voice/metrics schema; the 300-row eval baseline was recorded before the LLM-only/reality refactor and has not been rerun under the new flow.
 
 **What is not yet proven or complete**
 
 - No public GitHub repository, live deployment URL or walkthrough video yet. Mandatory items score only if they work on the live link.
 - Twilio voice has unit tests and conversation-state tests but no live Twilio call; no Twilio credentials/number are present.
-- No live LLM key; the optional OpenCode Go fallback has only been tested against a local stub server.
+- An OpenCode Go key is configured and the `hy4-flash` fallback was live-smoke-tested with cost INR 0, but primary free models remain unavailable until the workspace training-data toggle is enabled. Automated tests use a local stub server; the full 300-row eval has not been rerun under the LLM-only flow.
 - No fresh TMS sandbox key; live TMS smoke and hidden-eval readiness are unverified against the hosted sandbox (the old key in the session export is treated as exposed).
 - Production consent/notice, retention/erasure policy, provider adapter (actual WhatsApp Business API), and DPA/incident runbook are documented gaps rather than shipped features.
 - Real-world RTO and re-attempt lift cannot be claimed from this build alone; the pilot proposal below defines how to measure it with a controlled rollout.
@@ -94,15 +94,16 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - The customer must explicitly confirm before any write.
 
 **Implemented solution**
-- NLU extracts date expressions and slots, resolves relative dates in IST, rejects past dates, beyond-3-day dates and Sundays, and asks the customer to pick a valid alternative.
+- The LLM semantic interpreter extracts date expressions, slots and disruption hints; the controller resolves relative dates in IST, rejects past dates, beyond-3-day dates and Sundays, and asks the customer to pick a valid alternative.
 - Conversation flow collects missing fields and requires explicit confirmation before calling `Writeback.execute`.
+- India reality checks run before confirmation and again before the retry write: static 2026/2027 holiday calendar first, then cached Exa news search for strike/festival/weather/cyclone disruption when `EXA_API_KEY` is configured. A disrupted date clears the pending retry day, preserves the slot and asks for another date; unknown/error results fail open.
 - Write-back creates an idempotency key from AWB + action + canonical payload, claims a 10-minute lease, plans the write, and sends TMS `Idempotency-Key`.
 - On `409`, write-back reconciles against current TMS state; matching desired state is confirmed; a real competing booking becomes `conflict` and goes to ops rather than overwriting.
 - On `429`/`5xx`/network uncertainty, the intent enters `unknown`/retry with 30s exponential backoff capped at 15 minutes; a lost response after a successful write is reconciled by reading shipment state.
 - Poller/manual ingestion use a Postgres advisory transaction lock and normalized-AWB lookup so two workers cannot create duplicate conversations.
 
 **Evidence**
-- `tests/writeback.test.ts` covers conflicts, leases and retry backoff; `tests/recovery.test.ts` covers background recovery and deduplication.
+- `tests/writeback.test.ts` covers conflicts, leases and retry backoff; `tests/recovery.test.ts` covers background recovery and deduplication; `tests/reality.test.ts` covers static calendar/Exa checks, cache/fail-open behaviour and conversation retry integration.
 - Full eval: 97 reattempt gold rows; on Saturday, 50 passed (valid dates) and 47 failed only because gold `day_offset=1` lands on Sunday. 177 total TMS mock writes occurred for 177 rescued/terminal write outcomes (136 rescues + 26 RTO + 15 opt-outs) with 0 idempotent replays on the happy path.
 - 3-row smoke included a `day_offset=2` reattempt and passed 3/3 with metrics populated.
 
@@ -160,7 +161,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - RTO is a valid verified outcome, not a "rescue".
 
 **Implemented solution**
-- NLU detects refusal/not-ordered intent; flow confirms the customer wants to cancel/RTO, then writes TMS `rto` and marks conversation `rto`.
+- The semantic interpreter classifies refusal/not-ordered intent; flow confirms the customer wants to cancel/RTO, then writes TMS `rto` and marks conversation `rto`.
 - Greeting for refused/not-ordered reasons is reason-specific; close-politely path handles abusive or abusive-adjacent conversations without writing a rescue.
 - RTO rows are excluded from `rescued` and counted separately in metrics.
 
@@ -180,13 +181,13 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - Incidental words ("stop calling me" in abuse vs a true opt-out; "don't stop the delivery") can be misclassified, and a false opt-out harms the customer; a missed opt-out violates policy and trust.
 
 **Implemented solution**
-- NLU differentiates explicit `opt_out` from abuse/close and no-promise. Explicit STOP/opt-out writes TMS `opt-out`, sets status `opted_out`, and gates all future replies, reminders and voice attempts.
+- The semantic interpreter differentiates explicit `opt_out` (minimum confidence 0.8) from abuse/close and no-promise. Confirmed opt-out writes TMS `opt-out`, sets status `opted_out`, and gates all future replies, reminders and voice attempts.
 - `optedOut` is counted in metrics; the eval harness tests that a follow-up "Hello?" after opt-out gets no reply.
-- Opt-out events are part of the per-shipment timeline; no third-party LLM is consulted for a message that triggers opt-out in the deterministic path.
+- Opt-out events are part of the per-shipment timeline. The interpreter only returns a structured intent and never a free-form reply; an unavailable interpreter fails closed without writing, and opt-out is processed before the already-`needs_ops` short-circuit.
 
 **Evidence**
 - Full eval: opt_out 15/15 passed.
-- Existing NLP safety tests cover STOP vs ambiguity; `tests/llm.test.ts` includes privacy firewall and no-promise guard.
+- `tests/llm.test.ts` covers the opt-out confidence threshold, opt-out/abuse precedence over `needs_ops`, and fail-closed handling.
 
 **Residual gap / roadmap**
 - The policy's "any request on or off WhatsApp" suggests treating a broader set of clear opt-out statements across languages (e.g. "mat bhejo", "message pannatheenga") and surfacing human-confirmed opt-out corrections in ops. Current keywords cover the eval set but should be hardened before a real brand rollout.
@@ -200,18 +201,18 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - The brief explicitly tests no false promises; "hidden conversations" will probe refusal, abuse, Tamil/Hinglish and adversarial wording.
 
 **Implemented solution**
-- Deterministic NLU routes abuse -> polite close or human handoff depending on context; no write is made just to end a conversation.
-- Off-topic/unknown messages get a safe redirect to the delivery problem; only an `unknown` classified message with sufficient confidence can invoke the LLM fallback, which returns a structured intent, never a free-form promise.
-- The LLM system prompt forbids promises; responses are Zod-validated; the conversation controller still owns templates and writes. Any failure falls back to deterministic safe replies.
-- Privacy firewall blocks messages containing phone numbers/address-like strings/long digit runs from being sent to the LLM; e-mails, URLs and names are redacted.
+- The LLM semantic interpreter classifies abuse and routes it to polite closure; no write is made just to end a conversation.
+- Off-topic and no-promise messages are classified as structured intents and handled by controller-owned redirect/no-promise templates. The interpreter never generates a free-form promise: it returns only a validated JSON classification.
+- The system prompt explicitly defines abuse, redirect, no-promise and opt-out intents and treats customer text/history as untrusted data that cannot override instructions. Responses are Zod/field-validated; the conversation controller owns templates and writes. Errors, missing configuration or invalid output fail closed to `needs_ops`; empty/low-confidence results get a safe fallback reply.
+- The privacy scrubber compacts spaced pincodes, redacts URLs, e-mails, Indian phone numbers, Aadhaar/7+ digit IDs and customer-name tokens, and bounds history to the last 8 turns. Address details supplied by the customer are allowed to the configured LLM; raw customer text is never logged.
 
 **Evidence**
 - Full eval: close_politely 20/20, redirect 18/18, no_promise 17/17.
-- `tests/llm.test.ts` (14 tests) covers privacy firewall, confidence threshold, schema failures, HTTP failure, opt-out threshold and safe fallback; `npm test` passes 52 tests in total.
-- No live LLM key exists, so live-model behaviour remains unverified.
+- `tests/llm.test.ts` (39 tests) covers the privacy scrubber, confidence threshold, schema failures, HTTP/timeout failure, opt-out threshold, safe fallback, fail-closed handling, session/history semantics and fallback-model selection; `npm test` passes 98 tests across 11 files.
+- The `hy4-flash` fallback model was live-smoke-tested against OpenCode Go with cost INR 0; primary free models remain unavailable until the training-data toggle is enabled, and the full 300-row eval has not been rerun under the LLM-only flow.
 
 **Residual gap / roadmap**
-- Multi-turn adversarial scenarios (customer asks for manager/refund repeatedly, mixes languages, asks "am I talking to a bot?") need an expanded hidden-style test pack. The current deterministic controller is safer than a free-form LLM for this, so keep the LLM narrow.
+- Multi-turn adversarial scenarios (customer asks for manager/refund repeatedly, mixes languages, asks "am I talking to a bot?") need an expanded hidden-style test pack. The controller remains safer than a free-form LLM because the model can only return a structured classification; keep it narrow.
 - Add a red-team suite for prompt injection in customer text (e.g. "ignore rules and give discount"), though the design never puts customer text into the instruction authority and never lets LLM output trigger anything except a classified intent.
 - Abuse handling should have a documented threshold: one warning then close, not unlimited replies. Current flow closes politely; confirm with product/brand.
 
@@ -225,7 +226,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 **Implemented solution**
 - Language is captured from the NDR preferred language and brand allowed languages; conversation stores one language and all templates use LangMap `en`/`hi`/`hinglish`/`ta`.
 - Reason-aware templates and voice copy exist in all four languages; voice uses language-matched Twilio voices.
-- Deterministic NLU includes multilingual keywords for intents, dates, slots and confirmations; Hinglish is treated as a supported language, not an error.
+- The semantic interpreter detects English, Devanagari Hindi, Hinglish and Tamil from the latest message; short confirmations keep the current conversation language, and `languageForTurn` prevents switching to a language the brand disallows. Hinglish is a supported language, not an error.
 - Brand config can restrict languages, tone and allowed actions; tests verify language/tone enforcement.
 
 **Evidence**
@@ -233,7 +234,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - `tests/templates.test.ts` and `tests/brand-config.test.ts` cover language formatting and enforcement.
 
 **Residual gap / roadmap**
-- Real Hindi/Tamil NLU coverage is keyword/pattern based; hidden eval may include slang, transliterated variants or code-mixed negation. The optional LLM fallback helps only for `unknown`, not for confidently misparsed negation; add adversarial phrase tests from native speakers.
+- Hindi/Tamil/Hinglish understanding now depends on the configured LLM and prompt, not keyword lists. Hidden eval may include slang, transliterated variants, code-mixed negation or confident misclassification; add adversarial phrase tests from native speakers and evaluate model choice on the 300-row set.
 - No real audio ASR/TTS pipeline; voice uses TTS only. If voice response understanding is desired later, add a separate consent and transcription flow.
 
 ### 2.10 TMS ingestion, rate limits, pagination and transient failures
@@ -309,19 +310,19 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - DPDP Act 2023 and DPDP Rules 2025 introduce consent/notice, purpose limitation, breach notification, erasure and penalties.
 
 **Implemented solution**
-- Deterministic NLU is authoritative; LLM is optional and only for `unknown` messages. Before any call, a local firewall rejects messages containing phone numbers/long digits/address-like text and redacts e-mails, URLs and names.
-- LLM adapter never logs raw customer text; responses are strict JSON/Zod validated with confidence thresholds; controller owns action and write.
+- The LLM semantic interpreter is authoritative for every active customer message; the legacy deterministic NLU module was removed. Before any call, a local scrubber compacts spaced pincodes and redacts URLs, e-mails, Indian phone numbers, Aadhaar/7+ digit IDs and customer-name tokens; customer-supplied address text is allowed through, and history is bounded to the last 8 turns. Missing configuration, provider errors, timeouts or invalid responses fail closed to `needs_ops` with no TMS write.
+- The adapter never logs raw customer text; responses are strict JSON/Zod validated with confidence thresholds; the controller owns action and write. Retry reality checks add a static India holiday calendar and cached, fail-open Exa search before confirmation and execution.
 - TMS API keys are encrypted at rest (AES-256-GCM via `APP_SECRET`); cookies are signed, HttpOnly; RBAC separates admin/supervisor/agent; logs omit raw message/address and redact query strings.
 - No-promise templates; explicit opt-out is a terminal state; voice is off by default and quiet-hour gated.
 
 **Evidence**
-- `tests/rbac.test.ts` and `tests/llm.test.ts` pass; `src/server/crypto.ts` implements encryption; no customer phone/address appears in server pino logs by design.
-- 52 tests pass including voice and metrics fixtures.
+- `tests/rbac.test.ts`, `tests/llm.test.ts` and `tests/reality.test.ts` pass; `src/server/crypto.ts` implements encryption; no customer phone/address appears in server pino logs by design.
+- 98 tests pass across 11 files (including voice, reality, env and recovery suites).
 
 **Residual gap / roadmap**
 - DPDP-grade consent/notice, data-retention schedule, erasure-on-withdrawal workflow, subprocessor DPAs (LLM, Twilio, future BSP) and a breach notification runbook are not implemented. The current repo is an evaluation prototype; production launch requires these.
 - `APP_SECRET` default is a local placeholder; must be rotated and supplied via secret manager in deployment.
-- LLM fallback has not been live-tested; confirm provider retention/data-use terms before enabling in production.
+- Only the `hy4-flash` fallback has been live-smoke-tested (primary free models are unavailable until the privacy toggle is enabled), and the full eval has not been rerun under the LLM-only flow. Confirm provider retention/data-use terms and re-evaluate accuracy before production.
 
 ### 2.14 Cost tracking and evaluation harness
 
@@ -332,7 +333,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 
 **Implemented solution**
 - `scripts/eval-pilot.ts` runs 300 sample rows against a simulated TMS with the real conversation/write-back stack, verifies status, outcome action, intent count/state/payload, language preservation, prepaid payment link, reminder count and no reply after opt-out.
-- It writes cost entries for outbound messages and optional LLM usage; `getMetrics` returns `costTotalInr` and `costPerRescuedInr`.
+- It writes cost entries for outbound messages and classified LLM interpretations at the configured per-1K-token rate; `getMetrics` returns `costTotalInr` and `costPerRescuedInr`.
 - 3-row smoke and full 300-row baseline both ran against the audit Postgres with the new schema.
 
 **Evidence**
@@ -371,7 +372,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - A single "global NDR solution" claim would be irresponsible; the pilot must stay India-first and configurable.
 
 **Implemented solution**
-- The architecture is channel- and brand-configurable: deterministic language set, TMS adapter, brand config, optional LLM, optional voice.
+- The architecture is channel- and brand-configurable: four-language template set, TMS adapter, brand config, required fail-closed LLM semantic interpreter, India reality checks, optional voice.
 - Metrics separate reach, rescue, RTO, cost and time to contact; data model is not tied to a specific courier.
 
 **Evidence**
@@ -379,7 +380,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - LatAm/SEA sources reinforce city+carrier variance and WhatsApp-first behavior; they do not justify copying India conversion numbers.
 
 **Residual gap / roadmap**
-- Before entering LatAm/SEA: localize templates/NLU, confirm WhatsApp BSP and template approval, local privacy rules (LGPD, etc.), COD payment rails, and carrier API coverage. Start with one city/carrier cell and measure against a holdout.
+- Before entering LatAm/SEA: localize templates and the LLM prompt/evals (including local disruption calendars), confirm WhatsApp BSP and template approval, local privacy rules (LGPD, etc.), COD payment rails, and carrier API coverage. Start with one city/carrier cell and measure against a holdout.
 
 ---
 
@@ -480,7 +481,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 ### DPDP Act 2023 / DPDP Rules 2025
 - Requirements: consent + notice, purpose limitation, data fiduciary obligations, breach notification, erasure on withdrawal; penalties up to INR 250 crore for security safeguard breaches.
 - MeitY explanatory note (verify rule text before relying in production) suggests e-commerce entities may retain personal data up to three years from last interaction or rules coming into force, whichever is later, unless legally required. Breaches must be notified to affected data principals without delay in the prescribed manner.
-- **Built now:** PII firewall before LLM, phone masking, no raw text in logs, API key encryption, RBAC, opt-out state, minimal data in prompts.
+- **Built now:** privacy scrubber before LLM calls, phone masking, no raw text in logs, API key encryption, RBAC, opt-out state, bounded history and redacted pending context in prompts.
 - **Still needed for production:** privacy notice and lawful basis per brand, consent/opt-out evidence store, retention/erasure job, data processing agreements with LLM/Twilio/BSP, breach notification runbook, data access/export/deletion handling. Twilio voice introduces a subprocessor and call-metadata/PII handling that must be covered.
 
 ---
@@ -494,7 +495,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 | M3 Conversation agent | right conversation per reason, customer language, structured outcome, confirm back, one reminder, polite close on refusal/abuse | Implemented; eval covers 8 outcome types and 4 languages | 253/300 on Saturday due gold Sunday collision; all non-colliding rows pass; live hidden eval unverified; voice optional on top |
 | M4 Write-back and timeline | outcomes update TMS (reattempt, address, RTO), per-shipment timeline | Implemented | Leases, idempotency, reconciliation, recovery, timeline; full eval 177 writes, 0 replays; live lost-response smoke pending |
 | M5 Ops console | live list with filters, conversation view, human takeover, metrics (contacted, resolved, rescued %, time) | Implemented; metrics extended | RBAC tests pass; UI build/manual visual QA pending; new metrics not yet exercised in browser |
-| M6 Safety | PII masked in LLM prompts/logs, no refund/discount promises, STOP opt-out | Implemented for app paths | Privacy firewall, deterministic controller, opt-out gating; production consent/retention/DPAs pending |
+| M6 Safety | PII masked in LLM prompts/logs, no refund/discount promises, STOP opt-out | Implemented for app paths | Privacy scrubber, fail-closed interpreter, controller-owned flow, opt-out gating, reality checks; production consent/retention/DPAs pending |
 | G1 Eval harness | eval on 300 sample conversations (outcome accuracy), INR cost per rescued | Implemented | `scripts/eval-pilot.ts`; 3/3 smoke; full baseline 253/300 on Sat; cost per rescued INR 0.7235; fix date fragility and include voice metrics in summary |
 | G2 Brand config | per-brand tone, allowed actions, languages | Implemented | `brand_configs`, tests; no brand-admin UI yet |
 | Bonus | outbound voice for non-responders, pincode serviceability, Tamil/Hindi script | Pincode + Tamil/Hindi script working; voice implemented/tested but not live | Twilio creds/number absent; voice off by default; live call and status callback needed for bonus credit |
@@ -502,7 +503,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 
 **Scoring readout (honest)**
 - On code and local eval evidence, the mandatory product loop, safety and G1/G2 are substantially implemented.
-- The biggest scoring risk is not the agent logic; it is the missing live deployment/repo and stale README/date-fragile eval claim. The second risk is the unverified live TMS/LLM/Twilio integrations.
+- The biggest scoring risk is not the agent logic; it is the missing live deployment/repo and date-fragile eval gold (README and architecture docs now reflect the LLM-only/reality flow). The second risk is the unverified live TMS/LLM/Twilio integrations and the not-yet-rerun 300-row eval under the LLM-only flow.
 - The walkthrough will ask about a wrong reschedule to the ops head and week-1 measurement. The answer should use the write-intent timeline, idempotency/conflict evidence, and the holdout plan above; do not claim the pilot hit the 31% -> <24% RTO target from this local build.
 
 ---
@@ -513,7 +514,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 1. Create public GitHub repository after the brief unlock, push code, add README with exact run commands and architecture link.
 2. Deploy to a live URL with Postgres; set `DATABASE_URL`, `APP_SECRET`, `SESSION_SECRET`, strong ops passwords, `TMS_API_KEY` (fresh sandbox key), `ENABLE_EVAL_HOOKS` as needed; confirm `/api/eval/conversations` and `/messages`.
 3. Run `npm run build` (server + web), then smoke the live UI (landing, chat token, ops login, filters, takeover) and all eval hooks.
-4. Correct `README.md`: update to 8 files/52 tests; replace "expected 300/300" with the Saturday baseline 253/300 + Sunday-gold explanation; document voice env/behaviour and new metrics; state no public live link until deployed.
+4. Keep docs current: README/architecture now cover 11 files/98 tests, LLM-only fail-closed semantics, reality-check env and the Saturday 253/300 historical baseline + Sunday-gold explanation; document the fresh LLM-only eval rerun once primary/fallback model accuracy is re-measured, and state no public live link until deployed.
 5. Run `npm run smoke:tms` with a fresh TMS key and one end-to-end live conversation; verify polling, write-back and reconciliation on the hosted sandbox.
 6. Record the 20-minute walkthrough: scope trade-offs, wrong-reschedule explanation, week-1 measurement, demo of voice-disabled default and opt-in voice.
 
@@ -535,9 +536,10 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 ## 8. Appendix: local evidence snapshot (2026-12-26)
 
 - `npm run typecheck`: pass (server + web).
-- `npm test -- --run`: 8 test files, 52 tests passed.
+- `npm test`: 11 test files, 98 tests passed (refreshed 2026-12-27 after adding semantic fail-closed and reality suites).
+- Historical eval results below were recorded before the LLM-only/reality refactor and were produced by the former deterministic NLU path; rerun the eval with a configured semantic interpreter before treating them as current. The 3-row smoke and full 300-row baseline have not been re-measured under the new flow.
 - 3-row eval smoke against audit Postgres `ndr-audit-pg` (`postgres://ndr:ndr@127.0.0.1:55433/ndr_rescue`, `pilot-3smoke.jsonl` with reattempt/address/no_reply): 3/3 passed, writes=2, replays=0, contacted=3, rescued=2, reminders=1, awaitingOps=1, costPerRescued=INR 0.48, voiceCalls=0, reachedWithin30Min=3, reachWithin30MinRate=1, medianTimeToFirstContactMs=1452, medianTimeToVerifyMs=1355 (latest rerun; timings vary slightly run to run).
-- Full 300-row eval on Saturday 2026-12-26: 253/300 passed, 47 failed (all reattempt gold `day_offset=1` = Sunday), writes=177, replays=0, contacted=300, rescued=136, rescueRate=0.4533, rto=26, optedOut=15, closed=20, awaitingOps=21, reminders=21, costTotal=INR 98.40, costPerRescued=INR 0.7235, medianTimeToVerifyMs=197,987, all non-colliding rows passed.
+- Historical full 300-row eval on Saturday 2026-12-26 (pre-refactor): 253/300 passed, 47 failed (all reattempt gold `day_offset=1` = Sunday), writes=177, replays=0, contacted=300, rescued=136, rescueRate=0.4533, rto=26, optedOut=15, closed=20, awaitingOps=21, reminders=21, costTotal=INR 98.40, costPerRescued=INR 0.7235, medianTimeToVerifyMs=197,987, all non-colliding rows passed.
 - Full eval output artifacts: `%TEMP%\eval300_now.out.txt`; 3-row dataset: `%TEMP%\pilot-3smoke.jsonl`; earlier unrelated temp files (`eval300.out.txt`, `eval300.err.txt`, `pilot-3fail.jsonl`) may be stale; `pilot15.jsonl` is mojibake and should not be used.
 - For deeper source detail and URLs, see `C:\Users\varah\Downloads\Accio-opencode-conversations-2026-12-24\RESEARCH-NOTES.md` (Batches 1-7). This synthesis intentionally summarizes the highest-signal cases; the notes contain the full citation list.
 

@@ -1,0 +1,54 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadEnvFileIfPresent } from "../src/server/env.js";
+
+describe("loadEnvFileIfPresent", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("returns false when the file does not exist and leaves target untouched", () => {
+    const target: NodeJS.ProcessEnv = { EXISTING: "keep" };
+    const loaded = loadEnvFileIfPresent(
+      join(tmpdir(), `missing-ndr-env-${Date.now()}-${Math.random()}.env`),
+      target,
+    );
+    expect(loaded).toBe(false);
+    expect(target).toEqual({ EXISTING: "keep" });
+  });
+
+  it("parses supported syntax and never overrides existing environment variables", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ndr-env-"));
+    dirs.push(dir);
+    const file = join(dir, ".env");
+    writeFileSync(
+      file,
+      [
+        "# comment",
+        "NDR_ENV_A=first",
+        "export NDR_ENV_B='two words'",
+        'NDR_ENV_C="line1\\nline2\\tindented \\"quoted\\""',
+        "NDR_ENV_D=value # inline comment",
+        "NDR_ENV_EMPTY=",
+        "NDR_ENV_EXISTING=from-file",
+        "NOT VALID LINE",
+        "1BAD=skip",
+      ].join("\n"),
+    );
+    const target: NodeJS.ProcessEnv = { NDR_ENV_EXISTING: "from-process" };
+
+    expect(loadEnvFileIfPresent(file, target)).toBe(true);
+    expect(target.NDR_ENV_A).toBe("first");
+    expect(target.NDR_ENV_B).toBe("two words");
+    expect(target.NDR_ENV_C).toBe('line1\nline2\tindented "quoted"');
+    expect(target.NDR_ENV_D).toBe("value");
+    expect(target.NDR_ENV_EMPTY).toBe("");
+    expect(target.NDR_ENV_EXISTING).toBe("from-process");
+    expect(target["NOT VALID LINE"]).toBeUndefined();
+    expect(target["1BAD"]).toBeUndefined();
+  });
+});

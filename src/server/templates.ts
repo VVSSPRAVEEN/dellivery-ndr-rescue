@@ -1,6 +1,6 @@
 import type { Language, Slot, Tone } from "../shared/domain.js";
-import type { DayIssue } from "./nlu.js";
 import { formatDateLabel, dayWord, slotWord } from "./time.js";
+import type { DayIssue, RealityKind } from "./understanding.js";
 
 type AddressField = "line1" | "landmark" | "pincode";
 
@@ -260,6 +260,22 @@ const BODY = {
     hinglish: "Is brand ke liye yeh option available nahi hai. Main kisi doosre option mein madad kar sakta hoon ya ops team se madad mangwa sakta hoon.",
     hi: "इस ब्रांड के लिए यह विकल्प उपलब्ध नहीं है। मैं किसी दूसरे विकल्प में मदद कर सकता हूँ या ऑप्स टीम से सहायता मँगवा सकता हूँ।",
     ta: "இந்த பிராண்டிற்கு அந்த விருப்பம் கிடைக்காது. வேறு விருப்பத்திற்கு உதவ முடியும் அல்லது ஆப்ஸ் குழுவின் உதவியைக் கேட்கலாம்.",
+  },
+  assistantUnavailable: {
+    en: "I cannot process your message right now, so no changes have been made. Our operations team will follow up with you.",
+    hinglish: "Abhi main aapka message process nahi kar pa raha, isliye koi change nahi kiya gaya hai. Hamari ops team aapse follow up karegi.",
+    hi: "अभी मैं आपका संदेश प्रोसेस नहीं कर पा रहा हूँ, इसलिए कोई बदलाव नहीं किया गया है। हमारी ऑप्स टीम आपसे संपर्क करेगी।",
+    ta: "இப்போது உங்கள் செய்தியை என்னால் செயலாக்க முடியவில்லை, எனவே எந்த மாற்றமும் செய்யப்படவில்லை. எங்கள் ஆப்ஸ் குழு உங்களைத் தொடர்பு கொள்ளும்.",
+  },
+  retryReality: {
+    en: (when: string, reason: string) =>
+      `I cannot book the re-attempt for ${when} because of ${reason}. Please choose another day and slot.`,
+    hinglish: (when: string, reason: string) =>
+      `Main ${when} ke liye re-attempt book nahi kar sakta kyunki ${reason}. Kripya doosra din aur slot bataiye.`,
+    hi: (when: string, reason: string) =>
+      `${when} के लिए दोबारा डिलीवरी बुक नहीं कर सकता क्योंकि ${reason}। कृपया दूसरा दिन और स्लॉट बताइए।`,
+    ta: (when: string, reason: string) =>
+      `${when}க்கு மறு-டெலிவரியை பதிவு செய்ய முடியாது, ஏனெனில் ${reason}. வேறு நாள் மற்றும் நேரத்தைத் தேர்வு செய்யவும்.`,
   },
 } as const;
 
@@ -548,4 +564,61 @@ export function renderAddressConflict(language: Language, existing: RetryWhen | 
 
 export function renderNotAllowed(language: Language): string {
   return safe(pick(language, BODY.notAllowed));
+}
+
+export function renderAssistantUnavailable(language: Language): string {
+  return safe(pick(language, BODY.assistantUnavailable));
+}
+
+function realityReason(language: Language, kind: RealityKind, label: string | null): string {
+  const base: Record<Language, Record<Exclude<RealityKind, null> | "none", string>> = {
+    en: {
+      holiday: "a public holiday",
+      festival: "a festival",
+      strike: "a strike or bandh",
+      weather: "severe weather",
+      other: "a local disruption",
+      none: "a delivery disruption",
+    },
+    hinglish: {
+      holiday: "public holiday",
+      festival: "festival",
+      strike: "strike ya bandh",
+      weather: "kharab mausam",
+      other: "local disruption",
+      none: "delivery disruption",
+    },
+    hi: {
+      holiday: "सार्वजनिक छुट्टी",
+      festival: "त्योहार",
+      strike: "हड़ताल या बंद",
+      weather: "खराब मौसम",
+      other: "स्थानीय व्यवधान",
+      none: "डिलीवरी व्यवधान",
+    },
+    ta: {
+      holiday: "பொது விடுமுறை",
+      festival: "பண்டிகை",
+      strike: "வேலைநிறுத்தம் அல்லது பந்த்",
+      weather: "மோசமான வானிலை",
+      other: "உள்ளூர் இடையூறு",
+      none: "டெலிவரி இடையூறு",
+    },
+  };
+  const phrase = base[language][kind ?? "none"];
+  const cleanLabel = label?.trim() ?? "";
+  return cleanLabel === "" ? phrase : `${phrase} (${cleanLabel})`;
+}
+
+export function renderRetryReality(
+  language: Language,
+  when: RetryWhen,
+  verdict: { readonly kind: RealityKind; readonly label: string | null },
+): string {
+  return safe(
+    pick(language, BODY.retryReality)(
+      formatRetryWhen(language, when),
+      realityReason(language, verdict.kind, verdict.label),
+    ),
+  );
 }

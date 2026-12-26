@@ -4,25 +4,25 @@ import { renderGreeting } from "../src/server/templates.js";
 
 describe("brand language enforcement", () => {
   it("keeps replies inside the languages configured for the brand", () => {
-    expect(languageForTurn("en", "कल शाम को भेज दीजिए", ["en"])).toBe("en");
-    expect(languageForTurn("en", "நாளை மாலை அனுப்புங்கள்", ["en"])).toBe("en");
-    expect(languageForTurn("en", "kal shaam bhejo", ["en"])).toBe("en");
+    expect(languageForTurn("en", "hi", ["en"])).toBe("en");
+    expect(languageForTurn("en", "ta", ["en"])).toBe("en");
+    expect(languageForTurn("en", "hinglish", ["en"])).toBe("en");
   });
 
   it("allows language switching when the detected language is configured", () => {
-    expect(languageForTurn("en", "कल शाम को भेज दीजिए", ["en", "hi"])).toBe("hi");
-    expect(languageForTurn("hi", "நாளை மாலை அனுப்புங்கள்", ["hi", "ta"])).toBe("ta");
-    expect(languageForTurn("en", "kal shaam bhejo", ["en", "hinglish"])).toBe("hinglish");
+    expect(languageForTurn("en", "hi", ["en", "hi"])).toBe("hi");
+    expect(languageForTurn("hi", "ta", ["hi", "ta"])).toBe("ta");
+    expect(languageForTurn("en", "hinglish", ["en", "hinglish"])).toBe("hinglish");
   });
 
-  it("preserves the current language for short Latin confirmations while allowed", () => {
-    expect(languageForTurn("hi", "Yes", ["hi", "en"])).toBe("hi");
-    expect(languageForTurn("hi", "Yes", ["en"])).toBe("en");
+  it("keeps the current language when the interpreter did not detect one", () => {
+    expect(languageForTurn("hi", null, ["hi", "en"])).toBe("hi");
+    expect(languageForTurn("hi", "en", ["en"])).toBe("en");
   });
 
-  it("falls back to a configured language when the current one is no longer allowed", () => {
-    expect(languageForTurn("hi", "theek hai", ["ta"])).toBe("ta");
-    expect(languageForTurn("hi", "Yes", ["en", "hinglish"])).toBe("en");
+  it("falls back to the first configured language when neither is allowed", () => {
+    expect(languageForTurn("hi", null, ["ta"])).toBe("ta");
+    expect(languageForTurn("hi", "ta", ["en", "hinglish"])).toBe("en");
   });
 });
 

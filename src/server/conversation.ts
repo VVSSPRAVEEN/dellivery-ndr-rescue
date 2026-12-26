@@ -10,21 +10,29 @@ import { emptyPendingData, isTerminalOutcome } from "../shared/domain.js";
 import type { AppConfig } from "./config.js";
 import { decryptSecret, encryptSecret, randomToken } from "./crypto.js";
 import { NotFoundError, ValidationError } from "./errors.js";
-import type { SemanticInterpreter } from "./llm.js";
+import type {
+  LlmConversationTurn,
+  LlmInterpretation,
+  SemanticInterpreter,
+  SemanticOutcome,
+} from "./llm.js";
+import type { RealityChecker, RealityVerdict } from "./reality.js";
 import type {
   AddressParse,
   DayIssue,
+  DisruptionHint,
   MessageClassification,
   RetryParse,
-} from "./nlu.js";
+} from "./understanding.js";
 import {
-  classifyIntent,
-  detectLanguage,
   isSixDigitPincode,
-} from "./nlu.js";
+  resolveLanguage,
+  unknownClassification,
+} from "./understanding.js";
 import type {
   ConversationPatch,
   ConversationRecord,
+  MessageRecord,
   MessageSender,
   Store,
   WriteIntentRecord,
@@ -37,6 +45,7 @@ import {
   renderAskRetryBoth,
   renderAskRetryDay,
   renderAskRetrySlot,
+  renderAssistantUnavailable,
   renderCancelPending,
   renderCloseAbuse,
   renderConfirmAddress,
@@ -60,6 +69,7 @@ import {
   renderRetryConflict,
   renderRetryFailed,
   renderRetryIssue,
+  renderRetryReality,
   renderRetrySuccess,
   renderRtoFailed,
   renderRtoSuccess,
@@ -116,6 +126,12 @@ interface RetryAdvance {
   readonly reply: string;
 }
 
+interface RetryRealityAdvance {
+  readonly advanced: RetryAdvance;
+  readonly events: readonly TimelineEventInput[];
+  readonly disrupted: boolean;
+}
+
 interface AddressAdvance {
   readonly pending: PendingAction;
   readonly reply: string;
@@ -135,29 +151,19 @@ function normalizeMessageText(text: string): string {
 
 export function languageForTurn(
   current: Language,
-  text: string,
+  detected: Language | null,
   allowedLanguages: readonly Language[],
 ): Language {
-  const detected = detectLanguage(text, current);
-  let preferred: Language;
-  if (detected !== "en" || current === "en") {
-    preferred = detected;
-  } else {
-    const words = text.trim().split(/\s+/);
-    const looksLikeShortConfirmation =
-      words.length <= 2 &&
-      /^(?:yes|no|ok|okay|correct|sure|please|hmm|hello|hi|stop|unsubscribe|opt[\s-]?out)\b/i.test(
-        text.trim(),
-      );
-    preferred = looksLikeShortConfirmation ? current : detected;
-  }
-  if (allowedLanguages.includes(preferred)) return preferred;
-  if (allowedLanguages.includes(current)) return current;
-  return allowedLanguages[0] ?? "en";
+  return resolveLanguage(current, detected, allowedLanguages);
 }
 
 function hasAddressInput(parsed: AddressParse): boolean {
-  return parsed.line1 !== null || parsed.landmark !== null || parsed.pincode !== null;
+  return (
+    parsed.line1 !== null ||
+    parsed.landmark !== null ||
+    parsed.pincode !== null ||
+    parsed.city !== null
+  );
 }
 
 function mergeAddressData(base: PendingData, parsed: AddressParse): PendingData {
@@ -166,6 +172,7 @@ function mergeAddressData(base: PendingData, parsed: AddressParse): PendingData 
     line1: parsed.line1 ?? base.line1,
     landmark: parsed.landmark ?? base.landmark,
     pincode: parsed.pincode ?? base.pincode,
+    city: parsed.city ?? base.city,
   };
 }
 
@@ -264,6 +271,94 @@ function advanceRetryForToday(
   };
 }
 
+function historyTurns(messages: readonly MessageRecord[]): readonly LlmConversationTurn[] {
+  const turns: LlmConversationTurn[] = [];
+  for (const message of messages) {
+    if (message.sender === "customer") {
+      turns.push({ role: "customer", text: message.body });
+    } else if (message.sender === "agent") {
+      turns.push({ role: "agent", text: message.body });
+    }
+  }
+  return turns.slice(-8);
+}
+
+function pendingContextFor(pending: PendingAction | null): Readonly<Record<string, unknown>> | null {
+  if (pending === null) return null;
+  const base = { action: pending.action, stage: pending.stage };
+  if (pending.action === "reattempt") {
+    return { ...base, day_offset: pending.data.dayOffset, slot: pending.data.slot };
+  }
+  if (pending.action === "address_update") {
+    return {
+      ...base,
+      missing_fields: addressMissing(pending.data),
+      has_line1: pending.data.line1 !== null,
+      has_landmark: pending.data.landmark !== null,
+      has_pincode: pending.data.pincode !== null,
+      has_city: pending.data.city !== null,
+    };
+  }
+  return base;
+}
+
+function interpretationEvent(interpretation: LlmInterpretation): TimelineEventInput {
+  return {
+    eventType: "llm_interpretation",
+    detail: {
+      outcome: "classified",
+      intent: interpretation.intent,
+      confidence: interpretation.confidence,
+      language: interpretation.language,
+      day_offset: interpretation.dayOffset,
+      slot: interpretation.slot,
+      model: interpretation.model,
+      total_tokens: interpretation.totalTokens,
+      cost_inr: interpretation.costInr,
+      disruption_kinds: (interpretation.disruptions ?? []).map((hint) => hint.kind),
+    },
+  };
+}
+
+function skippedEvent(reason: string, reasons?: readonly string[]): TimelineEventInput {
+  return {
+    eventType: "llm_interpretation",
+    detail: {
+      outcome: "skipped",
+      reason,
+      ...(reasons !== undefined && reasons.length > 0 ? { reasons } : {}),
+    },
+  };
+}
+
+function errorEvent(errorName: string, httpStatus: number | null): TimelineEventInput {
+  return {
+    eventType: "llm_interpretation",
+    detail: { outcome: "error", error_name: errorName, http_status: httpStatus },
+  };
+}
+
+function realityEvent(verdict: RealityVerdict): TimelineEventInput {
+  return {
+    eventType: "delivery_reality_checked",
+    detail: {
+      status: verdict.status,
+      source: verdict.source,
+      kind: verdict.kind,
+      date_iso: verdict.dateIso,
+      city: verdict.city,
+    },
+  };
+}
+
+function isUnavailableOutcome(outcome: SemanticOutcome): boolean {
+  return (
+    outcome.kind === "error" ||
+    (outcome.kind === "skipped" &&
+      (outcome.reason === "unconfigured" || outcome.reason === "invalid_response"))
+  );
+}
+
 export type ConversationSource = "pilot" | "eval" | "manual" | "poll";
 
 export class ConversationService {
@@ -273,6 +368,7 @@ export class ConversationService {
   readonly #config: AppConfig;
   readonly #semantic: SemanticInterpreter | null;
   readonly #voice: VoiceCaller | null;
+  readonly #reality: RealityChecker | null;
 
   constructor(
     store: Store,
@@ -281,6 +377,7 @@ export class ConversationService {
     config: AppConfig,
     semantic: SemanticInterpreter | null = null,
     voice: VoiceCaller | null = null,
+    reality: RealityChecker | null = null,
   ) {
     this.#store = store;
     this.#tms = tms;
@@ -288,6 +385,7 @@ export class ConversationService {
     this.#config = config;
     this.#semantic = semantic;
     this.#voice = voice;
+    this.#reality = reality;
   }
 
   async createFromTms(input: {
@@ -763,39 +861,92 @@ export class ConversationService {
     const brand = await this.#store.getBrandConfig(conversation.brand, conversation.brand);
     const now = new Date();
     const todayIso = istTodayIso(now);
-    const language = languageForTurn(conversation.language, text, brand.languages);
+    const history = await this.#store.listMessages(conversationId);
 
     await this.#store.addMessage(conversationId, "customer", text, "chat");
     conversation =
       (await this.#store.updateConversation(conversationId, {
-        language,
         lastUserAt: now,
         lastMessageAt: now,
         reminderDueAt: null,
         handoffDueAt: null,
       })) ?? conversation;
 
-    const pendingRetry = conversation.pending?.action === "reattempt";
-    let classification = classifyIntent(text, todayIso, pendingRetry);
-
-    if (conversation.status === "opted_out") {
-      return { conversation, replies: [] };
-    }
-
-    if (classification.kind === "opt_out") {
-      return this.#handleOptOut(conversation, language, now);
-    }
-
     if (
+      conversation.status === "opted_out" ||
       conversation.status === "closed" ||
       conversation.status === "rescued" ||
-      conversation.status === "rto"
+      conversation.status === "rto" ||
+      conversation.takeover
     ) {
       return { conversation, replies: [] };
     }
 
-    if (conversation.takeover) {
-      return { conversation, replies: [] };
+    const baseLanguage = brand.languages.includes(conversation.language)
+      ? conversation.language
+      : (brand.languages[0] ?? conversation.language);
+
+    if (this.#semantic === null) {
+      return this.#failClosed(conversation, baseLanguage, now, null);
+    }
+
+    let outcome: SemanticOutcome;
+    try {
+      outcome = await this.#semantic.interpret({
+        conversationId: conversation.id,
+        text,
+        todayIso,
+        language: baseLanguage,
+        allowedLanguages: brand.languages,
+        pendingAction: conversation.pending?.action ?? null,
+        pendingStage: conversation.pending?.stage ?? null,
+        pendingContext: pendingContextFor(conversation.pending),
+        customerName: conversation.customerName,
+        recentMessages: historyTurns(history),
+      });
+    } catch (error) {
+      outcome = {
+        kind: "error",
+        errorName: error instanceof Error ? error.name : "UnknownError",
+        httpStatus: null,
+      };
+    }
+
+    let llmEvent: TimelineEventInput | null = null;
+    let classification: MessageClassification;
+    let language = baseLanguage;
+    let disruptions: readonly DisruptionHint[] = [];
+
+    if (outcome.kind === "classified") {
+      const interpretation = outcome.interpretation;
+      classification = interpretation.classification;
+      language = languageForTurn(baseLanguage, interpretation.language, brand.languages);
+      disruptions = interpretation.disruptions;
+      llmEvent = interpretationEvent(interpretation);
+      await this.#store.addCost(
+        conversation.id,
+        "llm_inference",
+        interpretation.costInr,
+        `${interpretation.model}:${interpretation.totalTokens}tok`,
+      );
+    } else if (outcome.kind === "skipped") {
+      llmEvent = skippedEvent(outcome.reason, outcome.reasons);
+      if (isUnavailableOutcome(outcome)) {
+        return this.#failClosed(conversation, baseLanguage, now, llmEvent);
+      }
+      classification = unknownClassification();
+    } else {
+      llmEvent = errorEvent(outcome.errorName, outcome.httpStatus);
+      return this.#failClosed(conversation, baseLanguage, now, llmEvent);
+    }
+
+    const intentEvent: TimelineEventInput = {
+      eventType: "intent_detected",
+      detail: { kind: classification.kind },
+    };
+
+    if (classification.kind === "opt_out") {
+      return this.#handleOptOut(conversation, language, now, llmEvent);
     }
 
     if (classification.kind === "abuse") {
@@ -811,9 +962,11 @@ export class ConversationService {
         "abuse_closure",
         now,
         [
-          { eventType: "intent_detected", detail: { kind: classification.kind } },
+          ...(llmEvent !== null ? [llmEvent] : []),
+          intentEvent,
           { eventType: "abuse_closure", detail: null },
         ],
+        language,
       );
     }
 
@@ -825,79 +978,63 @@ export class ConversationService {
         "needs_ops",
         now,
         [
-          { eventType: "intent_detected", detail: { kind: classification.kind } },
+          ...(llmEvent !== null ? [llmEvent] : []),
+          intentEvent,
           { eventType: "customer_waiting_for_ops", detail: null },
         ],
+        language,
       );
     }
 
-    // Deterministic NLU is authoritative. Only when it cannot classify the
-    // message do we consult the optional semantic fallback (LLM). The result is
-    // still routed through the same state machine, which owns every write.
-    let llmEvent: TimelineEventInput | null = null;
-    if (classification.kind === "unknown" && this.#semantic !== null) {
-      const outcome = await this.#semantic.interpret({
-        conversationId: conversation.id,
-        text,
-        todayIso,
-        language,
-        pendingAction: conversation.pending?.action ?? null,
-        customerName: conversation.customerName,
-      });
-      if (outcome.kind === "classified") {
-        const interpretation = outcome.interpretation;
-        classification = interpretation.classification;
-        llmEvent = {
-          eventType: "llm_fallback",
-          detail: {
-            outcome: "classified",
-            intent: interpretation.intent,
-            confidence: interpretation.confidence,
-            day_offset: interpretation.dayOffset,
-            slot: interpretation.slot,
-            model: interpretation.model,
-            total_tokens: interpretation.totalTokens,
-            cost_inr: interpretation.costInr,
-          },
-        };
-        await this.#store.addCost(
-          conversation.id,
-          "llm_inference",
-          interpretation.costInr,
-          `${interpretation.model}:${interpretation.totalTokens}tok`,
-        );
-        if (classification.kind === "opt_out") {
-          return this.#handleOptOut(conversation, language, now, llmEvent);
-        }
-      } else if (outcome.kind === "skipped") {
-        llmEvent = {
-          eventType: "llm_fallback",
-          detail: {
-            outcome: "skipped",
-            reason: outcome.reason,
-            ...(outcome.reasons !== undefined && outcome.reasons.length > 0
-              ? { reasons: outcome.reasons }
-              : {}),
-          },
-        };
-      } else {
-        llmEvent = {
-          eventType: "llm_fallback",
-          detail: {
-            outcome: "error",
-            error_name: outcome.errorName,
-            http_status: outcome.httpStatus,
-          },
-        };
-      }
-    }
+    const flow = await this.#processFlow(
+      conversation,
+      brand,
+      classification,
+      language,
+      todayIso,
+      now,
+      disruptions,
+    );
+    return this.#finish(
+      conversation,
+      flow.patch,
+      flow.reply,
+      flow.messageKind,
+      now,
+      [
+        ...(llmEvent !== null ? [llmEvent] : []),
+        intentEvent,
+        ...flow.events,
+      ],
+      language,
+    );
+  }
 
-    const flow = await this.#processFlow(conversation, brand, classification, language, todayIso, now);
-    return this.#finish(conversation, flow.patch, flow.reply, flow.messageKind, now, [
-      ...(llmEvent !== null ? [llmEvent] : []),
-      { eventType: "intent_detected", detail: { kind: classification.kind } },
-      ...flow.events,
-    ]);
+  async #failClosed(
+    conversation: ConversationRecord,
+    language: Language,
+    now: Date,
+    llmEvent: TimelineEventInput | null,
+  ): Promise<ProcessOutcome> {
+    const alreadyNeedsOps = conversation.status === "needs_ops";
+    const events: TimelineEventInput[] = [];
+    if (llmEvent !== null) events.push(llmEvent);
+    events.push({
+      eventType: "assistant_unavailable",
+      detail: { already_needs_ops: alreadyNeedsOps, replied: !alreadyNeedsOps },
+    });
+    if (alreadyNeedsOps) {
+      events.push({ eventType: "customer_waiting_for_ops", detail: null });
+    }
+    return this.#finish(
+      conversation,
+      { status: "needs_ops", needsOps: true },
+      alreadyNeedsOps ? null : renderAssistantUnavailable(language),
+      alreadyNeedsOps ? "needs_ops" : "assistant_unavailable",
+      now,
+      events,
+      language,
+    );
   }
 
   async #finish(
@@ -907,8 +1044,10 @@ export class ConversationService {
     messageKind: string,
     now: Date,
     events: readonly TimelineEventInput[],
+    language: Language,
   ): Promise<ProcessOutcome> {
     const extra: { -readonly [K in keyof ConversationPatch]: ConversationPatch[K] } = { ...patch };
+    extra.language = language;
     const finalStatus = patch.status ?? conversation.status;
     const finalReminderSentAt =
       patch.reminderSentAt !== undefined ? patch.reminderSentAt : conversation.reminderSentAt;
@@ -990,6 +1129,7 @@ export class ConversationService {
           detail: { tms_result: result.kind, code, verified },
         },
       ],
+      language,
     );
   }
 
@@ -1016,10 +1156,19 @@ export class ConversationService {
     language: Language,
     todayIso: string,
     now: Date,
+    disruptions: readonly DisruptionHint[],
   ): Promise<FlowResult> {
     const pending = conversation.pending;
     if (pending === null) {
-      return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+      return this.#handleFresh(
+        conversation,
+        brand,
+        classification,
+        language,
+        todayIso,
+        now,
+        disruptions,
+      );
     }
     if (pending.action === "reattempt") {
       return this.#handlePendingRetry(
@@ -1030,6 +1179,7 @@ export class ConversationService {
         language,
         todayIso,
         now,
+        disruptions,
       );
     }
     if (pending.action === "address_update") {
@@ -1041,6 +1191,7 @@ export class ConversationService {
         language,
         todayIso,
         now,
+        disruptions,
       );
     }
     if (pending.action === "prepaid") {
@@ -1050,7 +1201,15 @@ export class ConversationService {
       if (classification.kind === "negative") {
         return this.#cancelPending(conversation, language, pending, now);
       }
-      return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+      return this.#handleFresh(
+        conversation,
+        brand,
+        classification,
+        language,
+        todayIso,
+        now,
+        disruptions,
+      );
     }
     // pending.action === "rto"
     if (classification.kind === "affirmative") {
@@ -1059,7 +1218,15 @@ export class ConversationService {
     if (classification.kind === "negative") {
       return this.#cancelPending(conversation, language, pending, now);
     }
-    return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+    return this.#handleFresh(
+      conversation,
+      brand,
+      classification,
+      language,
+      todayIso,
+      now,
+      disruptions,
+    );
   }
 
   async #handleFresh(
@@ -1069,6 +1236,7 @@ export class ConversationService {
     language: Language,
     todayIso: string,
     now: Date,
+    disruptions: readonly DisruptionHint[],
   ): Promise<FlowResult> {
     switch (classification.kind) {
       case "redirect":
@@ -1143,11 +1311,18 @@ export class ConversationService {
           language,
           todayIso,
         );
+        const checked = await this.#advanceRetryWithReality(
+          conversation,
+          advanced,
+          language,
+          todayIso,
+          disruptions,
+        );
         return {
-          patch: { pending: advanced.pending, status: "open", needsOps: false },
-          reply: advanced.reply,
-          messageKind: "retry_prompt",
-          events: [],
+          patch: { pending: checked.advanced.pending, status: "open", needsOps: false },
+          reply: checked.advanced.reply,
+          messageKind: checked.disrupted ? "retry_reality" : "retry_prompt",
+          events: checked.events,
         };
       }
       case "affirmative":
@@ -1176,6 +1351,7 @@ export class ConversationService {
     language: Language,
     todayIso: string,
     now: Date,
+    disruptions: readonly DisruptionHint[],
   ): Promise<FlowResult> {
     const parsed = classification.retry;
     const hasNew =
@@ -1184,7 +1360,15 @@ export class ConversationService {
     if (!hasNew) {
       if (pending.stage === "confirming") {
         if (classification.kind === "affirmative") {
-          return this.#executeRetry(conversation, brand, language, pending.data, todayIso, now);
+          return this.#executeRetry(
+            conversation,
+            brand,
+            language,
+            pending.data,
+            todayIso,
+            now,
+            disruptions,
+          );
         }
         if (classification.kind === "negative") {
           return this.#cancelPending(conversation, language, pending, now);
@@ -1196,15 +1380,30 @@ export class ConversationService {
           classification.kind === "rto" ||
           classification.kind === "address"
         ) {
-          return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+          return this.#handleFresh(
+            conversation,
+            brand,
+            classification,
+            language,
+            todayIso,
+            now,
+            disruptions,
+          );
         }
         const when = retryWhenFromData(pending.data, todayIso);
         if (when !== null) {
+          const checked = await this.#advanceRetryWithReality(
+            conversation,
+            { pending, reply: renderConfirmRetry(language, when) },
+            language,
+            todayIso,
+            disruptions,
+          );
           return {
-            patch: { pending, status: "open", needsOps: false },
-            reply: renderConfirmRetry(language, when),
-            messageKind: "retry_confirm",
-            events: [],
+            patch: { pending: checked.advanced.pending, status: "open", needsOps: false },
+            reply: checked.advanced.reply,
+            messageKind: checked.disrupted ? "retry_reality" : "retry_confirm",
+            events: checked.events,
           };
         }
       } else {
@@ -1218,17 +1417,32 @@ export class ConversationService {
           classification.kind === "rto" ||
           classification.kind === "address"
         ) {
-          return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+          return this.#handleFresh(
+            conversation,
+            brand,
+            classification,
+            language,
+            todayIso,
+            now,
+            disruptions,
+          );
         }
       }
     }
 
     const advanced = advanceRetryForToday(pending.data, parsed, language, todayIso);
+    const checked = await this.#advanceRetryWithReality(
+      conversation,
+      advanced,
+      language,
+      todayIso,
+      disruptions,
+    );
     return {
-      patch: { pending: advanced.pending, status: "open", needsOps: false },
-      reply: advanced.reply,
-      messageKind: "retry_prompt",
-      events: [],
+      patch: { pending: checked.advanced.pending, status: "open", needsOps: false },
+      reply: checked.advanced.reply,
+      messageKind: checked.disrupted ? "retry_reality" : "retry_prompt",
+      events: checked.events,
     };
   }
 
@@ -1240,6 +1454,7 @@ export class ConversationService {
     language: Language,
     todayIso: string,
     now: Date,
+    disruptions: readonly DisruptionHint[],
   ): Promise<FlowResult> {
     const hasNew = hasAddressInput(classification.address);
 
@@ -1257,7 +1472,15 @@ export class ConversationService {
         classification.kind === "rto" ||
         classification.kind === "reattempt"
       ) {
-        return this.#handleFresh(conversation, brand, classification, language, todayIso, now);
+        return this.#handleFresh(
+          conversation,
+          brand,
+          classification,
+          language,
+          todayIso,
+          now,
+          disruptions,
+        );
       }
       const missing = addressMissing(pending.data);
       if (missing.length === 0) {
@@ -1283,6 +1506,47 @@ export class ConversationService {
     const data = mergeAddressData(pending.data, classification.address);
     const advanced = await this.#advanceAddress(conversation, language, data, true);
     return this.#addressFlowResult(language, advanced);
+  }
+
+  async #advanceRetryWithReality(
+    conversation: ConversationRecord,
+    advanced: RetryAdvance,
+    language: Language,
+    todayIso: string,
+    disruptions: readonly DisruptionHint[],
+  ): Promise<RetryRealityAdvance> {
+    const pending = advanced.pending;
+    if (pending.action !== "reattempt" || pending.stage !== "confirming") {
+      return { advanced, events: [], disrupted: false };
+    }
+    const when = retryWhenFromData(pending.data, todayIso);
+    if (when === null) return { advanced, events: [], disrupted: false };
+    const verdict = await this.#checkReality(when.dateIso, conversation.addressCity, disruptions);
+    if (verdict === null) return { advanced, events: [], disrupted: false };
+    const events: readonly TimelineEventInput[] = [realityEvent(verdict)];
+    if (verdict.status !== "disrupted") return { advanced, events, disrupted: false };
+    const disruptedPending = pendingRetry({ ...pending.data, dayOffset: null }, "collecting");
+    return {
+      advanced: {
+        pending: disruptedPending,
+        reply: renderRetryReality(language, when, verdict),
+      },
+      events,
+      disrupted: true,
+    };
+  }
+
+  async #checkReality(
+    dateIso: string,
+    city: string | null,
+    hints: readonly DisruptionHint[],
+  ): Promise<RealityVerdict | null> {
+    if (this.#reality === null) return null;
+    try {
+      return await this.#reality.check({ dateIso, city, hints });
+    } catch {
+      return { status: "unknown", source: "none", kind: null, dateIso, city, label: null };
+    }
   }
 
   #addressFlowResult(language: Language, advanced: AddressAdvance): FlowResult {
@@ -1380,6 +1644,7 @@ export class ConversationService {
     data: PendingData,
     todayIso: string,
     now: Date,
+    disruptions: readonly DisruptionHint[],
   ): Promise<FlowResult> {
     if (!isAllowed(brand, "reattempt")) {
       return this.#simpleFlow(renderNotAllowed(language), "not_allowed");
@@ -1394,6 +1659,21 @@ export class ConversationService {
         events: [],
       };
     }
+    const verdict = await this.#checkReality(when.dateIso, conversation.addressCity, disruptions);
+    const realityEvents: readonly TimelineEventInput[] =
+      verdict === null ? [] : [realityEvent(verdict)];
+    if (verdict !== null && verdict.status === "disrupted") {
+      return {
+        patch: {
+          pending: pendingRetry({ ...data, dayOffset: null }, "collecting"),
+          status: "open",
+          needsOps: false,
+        },
+        reply: renderRetryReality(language, when, verdict),
+        messageKind: "retry_reality",
+        events: realityEvents,
+      };
+    }
     const payload: WritePayload = {
       date: when.dateIso,
       slot: when.slot,
@@ -1406,9 +1686,13 @@ export class ConversationService {
       action: "reattempt",
       payload,
     });
+    const withReality = (flow: FlowResult): FlowResult =>
+      realityEvents.length === 0
+        ? flow
+        : { ...flow, events: [...realityEvents, ...flow.events] };
 
     if (result.kind === "success") {
-      return {
+      return withReality({
         patch: {
           pending: null,
           status: "rescued",
@@ -1424,11 +1708,11 @@ export class ConversationService {
             detail: { action: "reattempt", verified_by: result.verifiedBy },
           },
         ],
-      };
+      });
     }
     if (result.kind === "failed") {
       if (result.code === "BAD_DATE") {
-        return {
+        return withReality({
           patch: {
             pending: pendingRetry({ ...data, dayOffset: null }, "collecting"),
             status: "open",
@@ -1437,10 +1721,10 @@ export class ConversationService {
           reply: renderRetryIssue(language, "out_of_range"),
           messageKind: "write_failed",
           events: [{ eventType: "write_failed", detail: { action: "reattempt", code: result.code } }],
-        };
+        });
       }
       if (result.code === "BAD_SLOT") {
-        return {
+        return withReality({
           patch: {
             pending: pendingRetry({ ...data, slot: null }, "collecting"),
             status: "open",
@@ -1449,9 +1733,9 @@ export class ConversationService {
           reply: renderAskRetrySlot(language, when.dayOffset),
           messageKind: "write_failed",
           events: [{ eventType: "write_failed", detail: { action: "reattempt", code: result.code } }],
-        };
+        });
       }
-      return {
+      return withReality({
         patch: {
           pending: pendingRetry(data, "collecting"),
           status: "open",
@@ -1460,10 +1744,10 @@ export class ConversationService {
         reply: renderRetryFailed(language),
         messageKind: "write_failed",
         events: [{ eventType: "write_failed", detail: { action: "reattempt", code: result.code } }],
-      };
+      });
     }
     if (result.kind === "conflict") {
-      return {
+      return withReality({
         patch: { pending: null, status: "needs_ops", needsOps: true },
         reply: renderRetryConflict(
           language,
@@ -1471,22 +1755,22 @@ export class ConversationService {
         ),
         messageKind: "write_conflict",
         events: [{ eventType: "write_conflict", detail: { action: "reattempt", code: result.code } }],
-      };
+      });
     }
     if (result.kind === "unknown") {
-      return {
+      return withReality({
         patch: { pending: null, status: "needs_ops", needsOps: true },
         reply: renderPendingVerification(language),
         messageKind: "write_unknown",
         events: [{ eventType: "write_unknown", detail: { action: "reattempt", code: result.code } }],
-      };
+      });
     }
-    return {
+    return withReality({
       patch: { pending: null, status: "needs_ops", needsOps: true },
       reply: renderOpsFollowup(language),
       messageKind: "write_precheck_failed",
       events: [{ eventType: "write_precheck_failed", detail: { action: "reattempt", code: result.code } }],
-    };
+    });
   }
 
   async #executeAddress(

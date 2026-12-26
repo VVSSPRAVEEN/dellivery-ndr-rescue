@@ -7,6 +7,9 @@ import pg from "pg";
 import { loadConfig } from "../src/server/config.js";
 import { ConversationService } from "../src/server/conversation.js";
 import { migrate } from "../src/server/db.js";
+import { loadEnvFileIfPresent } from "../src/server/env.js";
+import { buildSemanticInterpreter } from "../src/server/llm.js";
+import { buildRealityChecker } from "../src/server/reality.js";
 import { Store } from "../src/server/store.js";
 import { TmsClient } from "../src/server/tms.js";
 import { Writeback } from "../src/server/writeback.js";
@@ -329,6 +332,7 @@ function normalized(value: string): string {
 
 async function main(): Promise<void> {
   const rootDir = process.cwd();
+  loadEnvFileIfPresent();
   const config = loadConfig(process.env);
   const pilotPath =
     process.env.PILOT_DATA_PATH ?? path.resolve(rootDir, "pilot", "sample_conversations.jsonl");
@@ -358,7 +362,22 @@ async function main(): Promise<void> {
     });
     const store = new Store(evalPool);
     const writeback = new Writeback(store, tms);
-    const conversations = new ConversationService(store, tms, writeback, config);
+    const semantic = buildSemanticInterpreter(config);
+    if (semantic === null) {
+      throw new Error(
+        "LLM semantic interpreter is not configured; set LLM_ENABLED=true, LLM_API_KEY, and LLM_BASE_URL",
+      );
+    }
+    const reality = buildRealityChecker(config);
+    const conversations = new ConversationService(
+      store,
+      tms,
+      writeback,
+      config,
+      semantic,
+      null,
+      reality,
+    );
 
     const results: RowResult[] = [];
     const todayIso = istTodayIso();

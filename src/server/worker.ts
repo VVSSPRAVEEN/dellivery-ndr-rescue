@@ -1,8 +1,10 @@
 import { loadConfig } from "./config.js";
 import { ConversationService } from "./conversation.js";
 import { createPool, migrate, waitForDatabase } from "./db.js";
+import { loadEnvFileIfPresent } from "./env.js";
 import { buildSemanticInterpreter } from "./llm.js";
 import { NdrPoller } from "./ndr-poller.js";
+import { buildRealityChecker } from "./reality.js";
 import { Scheduler } from "./scheduler.js";
 import { Store } from "./store.js";
 import { TmsClient } from "./tms.js";
@@ -10,6 +12,7 @@ import { buildVoiceCaller } from "./voice.js";
 import { Writeback } from "./writeback.js";
 
 async function main(): Promise<void> {
+  loadEnvFileIfPresent();
   const config = loadConfig();
   const pool = createPool(config.databaseUrl);
   await waitForDatabase(pool);
@@ -25,7 +28,8 @@ async function main(): Promise<void> {
   const writeback = new Writeback(store, tms);
   const semantic = buildSemanticInterpreter(config);
   const voice = buildVoiceCaller(config);
-  const conversations = new ConversationService(store, tms, writeback, config, semantic, voice);
+  const reality = buildRealityChecker(config);
+  const conversations = new ConversationService(store, tms, writeback, config, semantic, voice, reality);
   const scheduler = new Scheduler(store, conversations, config.schedulerIntervalMs);
   const poller =
     config.tmsNdrPollEnabled && config.tmsPollApiKeys.length > 0
@@ -51,8 +55,19 @@ async function main(): Promise<void> {
   process.stdout.write("NDR Rescue scheduler worker started\n");
   if (semantic !== null) {
     process.stdout.write(
-      `LLM semantic fallback enabled (model=${config.llmModel}, base=${config.llmBaseUrl})\n`,
+      `LLM semantic interpreter enabled (model=${config.llmModel}${config.llmFallbackModel === null ? "" : `, fallback=${config.llmFallbackModel}`}, base=${config.llmBaseUrl})\n`,
     );
+  } else {
+    process.stderr.write(
+      "LLM semantic interpreter is not configured; customer messages will fail closed\n",
+    );
+  }
+  if (config.realityCheckEnabled) {
+    process.stdout.write(
+      `Delivery reality checks enabled (live=${String(config.realityLiveEnabled)}, exa=${config.exaApiKey === null ? "missing" : "configured"}, timeoutMs=${config.realityTimeoutMs})\n`,
+    );
+  } else {
+    process.stderr.write("Delivery reality checks are disabled by configuration\n");
   }
   if (voice !== null) {
     process.stdout.write(
