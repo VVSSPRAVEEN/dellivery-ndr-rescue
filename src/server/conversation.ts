@@ -375,6 +375,69 @@ export class ConversationService {
     return { conversation: updated ?? conversation, greeting, created: true };
   }
 
+  async recoverIncompleteGreetings(limit = 500): Promise<number> {
+    const incomplete = await this.#store.listConversationsMissingFirstContact(limit);
+    let recovered = 0;
+
+    for (const conversation of incomplete) {
+      const [messages, timeline, brand] = await Promise.all([
+        this.#store.listMessages(conversation.id),
+        this.#store.listTimeline(conversation.id),
+        this.#store.getBrandConfig(conversation.brand, conversation.brand),
+      ]);
+
+      const existingGreeting = messages.find(
+        (message) => message.sender === "agent" && message.kind === "greeting",
+      );
+      let greetingAt: Date;
+
+      if (existingGreeting === undefined) {
+        const greeting = renderGreeting({
+          name: conversation.customerName,
+          brand: brand.displayName,
+          language: conversation.language,
+          tone: brand.tone,
+          reasonCode: conversation.ndrReason,
+        });
+        const message = await this.#store.addMessage(conversation.id, "agent", greeting, "greeting");
+        await this.#store.addCost(
+          conversation.id,
+          "outbound_message",
+          this.#config.outboundMessageCostInr,
+          "greeting",
+        );
+        greetingAt = message.createdAt;
+      } else {
+        greetingAt = existingGreeting.createdAt;
+      }
+
+      if (!timeline.some((event) => event.eventType === "conversation_created")) {
+        await this.#store.addTimeline(conversation.id, "conversation_created", {
+          source: "recovery",
+          brand: conversation.brand,
+          reason_code: conversation.ndrReason,
+        });
+      }
+
+      let lastMessageAt = greetingAt;
+      for (const message of messages) {
+        if (message.createdAt > lastMessageAt) lastMessageAt = message.createdAt;
+      }
+
+      const patch: ConversationPatch = {
+        firstContactedAt: greetingAt,
+        lastMessageAt,
+        ...(conversation.reminderDueAt === null
+          ? { reminderDueAt: new Date(greetingAt.getTime() + this.#config.reminderDelayMs) }
+          : {}),
+      };
+      await this.#store.updateConversation(conversation.id, patch);
+      recovered += 1;
+    }
+
+    return recovered;
+  }
+
   async receiveByToken(token: string, text: string): Promise<ProcessOutcome> {
     const conversation = await this.#store.getConversationByToken(token);
     if (conversation === null) throw new NotFoundError("Conversation not found");

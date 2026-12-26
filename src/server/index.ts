@@ -29,6 +29,22 @@ async function main(): Promise<void> {
   const conversations = new ConversationService(store, tms, writeback, config, semantic, voice);
   const scheduler = new Scheduler(store, conversations, config.schedulerIntervalMs);
   const app = await buildApp({ config, store, tms, conversations });
+  try {
+    const recovered = await conversations.recoverIncompleteGreetings();
+    if (recovered > 0) {
+      app.log.warn({ recovered }, "Recovered incomplete greeting conversations");
+    }
+  } catch (error) {
+    app.log.warn(
+      {
+        err:
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : { name: "UnknownError" },
+      },
+      "Failed to recover incomplete greeting conversations",
+    );
+  }
   if (semantic !== null) {
     app.log.info(
       { llmModel: config.llmModel, llmBaseUrl: config.llmBaseUrl },

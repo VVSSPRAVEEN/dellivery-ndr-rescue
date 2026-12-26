@@ -493,6 +493,17 @@ export class Store {
     return awbs;
   }
 
+  async listConversationsMissingFirstContact(limit = 500): Promise<readonly ConversationRecord[]> {
+    const result = await this.#pool.query<ConversationDbRow>(
+      `SELECT * FROM conversations
+       WHERE first_contacted_at IS NULL
+       ORDER BY created_at ASC
+       LIMIT $1`,
+      [limit],
+    );
+    return result.rows.map(mapConversation);
+  }
+
   async createConversation(input: ConversationInsert): Promise<ConversationRecord> {
     const result = await this.#pool.query<ConversationDbRow>(
       `INSERT INTO conversations (
