@@ -82,11 +82,21 @@ function greetingMessage(): MessageRecord {
 function makeService(options: {
   readonly messages: readonly MessageRecord[];
   readonly timeline?: readonly TimelineRecord[];
+  readonly costEntries?: readonly {
+    readonly kind: string;
+    readonly amountInr: number;
+    readonly detail: string | null;
+  }[];
 }) {
   const listConversationsMissingFirstContact = vi.fn(async () => [baseConversation()]);
   const getBrandConfig = vi.fn(async () => brand);
   const listMessages = vi.fn(async () => options.messages);
   const listTimeline = vi.fn(async () => options.timeline ?? []);
+  const costEntries = options.costEntries ?? [];
+  const getConversationCost = vi.fn(async () => ({
+    totalInr: costEntries.reduce((sum, entry) => sum + entry.amountInr, 0),
+    entries: costEntries,
+  }));
   const addMessage = vi.fn(async (_conversationId: string, sender: string, body: string, kind: string) => ({
     id: 2,
     conversationId: "conv_recovery",
@@ -110,6 +120,7 @@ function makeService(options: {
     getBrandConfig,
     listMessages,
     listTimeline,
+    getConversationCost,
     addMessage,
     addCost,
     addTimeline,
@@ -121,6 +132,7 @@ function makeService(options: {
     listConversationsMissingFirstContact,
     listMessages,
     listTimeline,
+    getConversationCost,
     addMessage,
     addCost,
     addTimeline,
@@ -130,7 +142,16 @@ function makeService(options: {
 
 describe("incomplete greeting recovery", () => {
   it("finishes metadata and timeline without resending an existing greeting", async () => {
-    const harness = makeService({ messages: [greetingMessage()] });
+    const harness = makeService({
+      messages: [greetingMessage()],
+      costEntries: [
+        {
+          kind: "outbound_message",
+          amountInr: config.outboundMessageCostInr,
+          detail: "greeting",
+        },
+      ],
+    });
 
     const recovered = await harness.service.recoverIncompleteGreetings();
 
@@ -178,5 +199,25 @@ describe("incomplete greeting recovery", () => {
       lastMessageAt: newMessageAt,
       reminderDueAt: new Date(newMessageAt.getTime() + config.reminderDelayMs),
     });
+  });
+
+  it("records a missing greeting cost when the crash happened between message and cost inserts", async () => {
+    const harness = makeService({ messages: [greetingMessage()], costEntries: [] });
+
+    const recovered = await harness.service.recoverIncompleteGreetings();
+
+    expect(recovered).toBe(1);
+    expect(harness.addMessage).not.toHaveBeenCalled();
+    expect(harness.addCost).toHaveBeenCalledWith(
+      "conv_recovery",
+      "outbound_message",
+      config.outboundMessageCostInr,
+      "greeting",
+    );
+    expect(harness.addTimeline).toHaveBeenCalledWith(
+      "conv_recovery",
+      "conversation_created",
+      expect.objectContaining({ source: "recovery" }),
+    );
   });
 });

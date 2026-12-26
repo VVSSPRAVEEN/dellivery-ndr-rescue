@@ -380,14 +380,18 @@ export class ConversationService {
     let recovered = 0;
 
     for (const conversation of incomplete) {
-      const [messages, timeline, brand] = await Promise.all([
+      const [messages, timeline, brand, cost] = await Promise.all([
         this.#store.listMessages(conversation.id),
         this.#store.listTimeline(conversation.id),
         this.#store.getBrandConfig(conversation.brand, conversation.brand),
+        this.#store.getConversationCost(conversation.id),
       ]);
 
       const existingGreeting = messages.find(
         (message) => message.sender === "agent" && message.kind === "greeting",
+      );
+      const hasGreetingCost = cost.entries.some(
+        (entry) => entry.kind === "outbound_message" && entry.detail === "greeting",
       );
       let greetingAt: Date;
 
@@ -409,6 +413,14 @@ export class ConversationService {
         greetingAt = message.createdAt;
       } else {
         greetingAt = existingGreeting.createdAt;
+        if (!hasGreetingCost) {
+          await this.#store.addCost(
+            conversation.id,
+            "outbound_message",
+            this.#config.outboundMessageCostInr,
+            "greeting",
+          );
+        }
       }
 
       if (!timeline.some((event) => event.eventType === "conversation_created")) {
