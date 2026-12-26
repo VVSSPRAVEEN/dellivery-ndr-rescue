@@ -1,0 +1,82 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: node
+    region: singapore
+    plan: free
+    branch: main
+    buildCommand: "npm ci && npm run build"
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dellivery-ndr-rescue-db
+          property: connectionString
+      - key: APP_SECRET
+        generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: ENABLE_EVAL_HOOKS
+        value: "false"
+      - key: OPS_PASSWORD
+        sync: false
+      - key: OPS_SUPERVISOR_PASSWORD
+        sync: false
+      - key: OPS_AGENT_PASSWORD
+        sync: false
+      - key: LLM_ENABLED
+        value: "true"
+      - key: LLM_BASE_URL
+        value: https://opencode.ai/inference/go/openai/v1
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: beam-contributor
+      - key: LLM_FALLBACK_MODEL
+        value: hy4-flash
+      - key: LLM_TIMEOUT_MS
+        value: "10000"
+      - key: LLM_MIN_CONFIDENCE
+        value: "0.7"
+      - key: LLM_COST_PER_1K_TOKENS_INR
+        value: "0"
+      - key: REALITY_CHECK_ENABLED
+        value: "true"
+      - key: EXA_API_KEY
+        sync: false
+      - key: TMS_BASE
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: TMS_API_KEY
+        sync: false
+      - key: TMS_NDR_POLL_ENABLED
+        value: "true"
+      - key: TMS_NDR_POLL_STATUS
+        value: open
+      - key: TMS_RATE_LIMIT_PER_MINUTE
+        value: "24"
+      - key: TMS_REQUEST_TIMEOUT_MS
+        value: "6000"
+      - key: TMS_WRITE_MAX_ATTEMPTS
+        value: "4"
+      - key: RUN_SCHEDULER
+        value: "true"
+      - key: SCHEDULER_INTERVAL_MS
+        value: "1000"
+      - key: REMINDER_DELAY_MS
+        value: "1800000"
+      - key: HANDOFF_DELAY_MS
+        value: "1800000"
+      - key: VOICE_CALLS_ENABLED
+        value: "false"
+
+databases:
+  - name: dellivery-ndr-rescue-db
+    databaseName: ndr_rescue
+    user: ndr
+    region: singapore
+    plan: free
