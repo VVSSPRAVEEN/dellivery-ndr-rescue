@@ -172,18 +172,37 @@ describe("LLM privacy firewall (scrubForLlm)", () => {
     expect(ids.redactions).toContain("number");
   });
 
-  it("allows address text, compacts spaced pincodes, and preserves non-six-digit pincodes", () => {
-    const result = scrubForLlm("Asha, deliver to Flat 4B, Green Colony, pincode 560 001");
+  it("redacts names, addresses, landmarks, cities and valid or invalid pincodes", () => {
+    const result = scrubForLlm("Asha, deliver to Flat 4B, Green Colony, pincode 560 001", "Asha Rao");
     expect(result.allowed).toBe(true);
     expect(result.reasons).toEqual([]);
-    expect(result.text).toContain("Flat 4B, Green Colony");
-    expect(result.text).toContain("560001");
-    expect(result.text).not.toContain("560 001");
-    expect(result.redactions).toContain("pincode_compacted");
+    expect(result.text).toContain("[name]");
+    expect(result.text).toContain("[address]");
+    expect(result.text).toContain("[pincode]");
+    expect(result.text).not.toContain("Asha");
+    expect(result.text).not.toContain("Flat 4B");
+    expect(result.text).not.toContain("Green Colony");
+    expect(result.text).not.toContain("560");
+    expect(result.redactions).toEqual(expect.arrayContaining(["address", "pincode", "name"]));
 
-    expect(scrubForLlm("My pincode is 5600").text).toBe("My pincode is 5600");
-    expect(scrubForLlm("घर का पता बदलना है").allowed).toBe(true);
-    expect(scrubForLlm("வீட்டு முகவரி மாற்ற வேண்டும்").allowed).toBe(true);
+    const pincode = scrubForLlm("My pincode is 5600");
+    expect(pincode.text).toBe("My pincode is [pincode]");
+    expect(pincode.redactions).toContain("pincode");
+
+    const cityAddress = scrubForLlm("42 Green Park, Bengaluru 560001");
+    expect(cityAddress.text).toContain("[address]");
+    expect(cityAddress.text).toContain("[pincode]");
+    expect(cityAddress.text).not.toContain("Green Park");
+    expect(cityAddress.text).not.toContain("Bengaluru");
+    expect(cityAddress.text).not.toContain("560001");
+  });
+
+  it("leaves pure address-intent messages without address details unmasked", () => {
+    for (const text of ["change my address", "Address galat hai", "घर का पता बदलना है", "வீட்டு முகவரி மாற்ற வேண்டும்"]) {
+      const result = scrubForLlm(text);
+      expect(result.allowed).toBe(true);
+      expect(result.text).toBe(text);
+    }
   });
 
   it("redacts e-mails, URLs and customer name tokens", () => {
@@ -275,7 +294,7 @@ describe("OpenAiCompatibleInterpreter", () => {
     );
   });
 
-  it("sends address text after scrubbing and maps extracted address fields", async () => {
+  it("redacts address details and builds the address locally instead of trusting the model", async () => {
     await withServer(
       () => ({
         body: completion(
@@ -287,10 +306,10 @@ describe("OpenAiCompatibleInterpreter", () => {
             rangeOutOfRange: false,
             slot: null,
             address: {
-              line1: "Flat 4B, Green Colony",
-              landmark: "Near Metro Station",
-              pincode: "5600",
-              city: "Bengaluru",
+              line1: "Model supplied lie",
+              landmark: "Model landmark",
+              pincode: "999999",
+              city: "Model City",
             },
             disruptions: [],
           }),
@@ -305,10 +324,18 @@ describe("OpenAiCompatibleInterpreter", () => {
 
         expect(requests).toHaveLength(1);
         const body = requests[0]?.body ?? {};
+        const systemMessage = messagesOf(body).find((message) => message.role === "system");
         const userMessage = messagesOf(body).find((message) => message.role === "user");
+        expect(systemMessage?.content).toContain("Do not extract or return address fields.");
+        expect(systemMessage?.content).not.toContain('"address":{');
         expect(userMessage?.content).toContain("[name]");
-        expect(userMessage?.content).toContain("Flat 4B, Green Colony");
+        expect(userMessage?.content).toContain("[address]");
+        expect(userMessage?.content).toContain("[pincode]");
         expect(userMessage?.content).not.toMatch(/asha/iu);
+        expect(userMessage?.content).not.toContain("Flat 4B");
+        expect(userMessage?.content).not.toContain("Green Colony");
+        expect(userMessage?.content).not.toContain("Bengaluru");
+        expect(userMessage?.content).not.toContain("metro");
 
         expect(outcome.kind).toBe("classified");
         if (outcome.kind !== "classified") return;
@@ -318,7 +345,7 @@ describe("OpenAiCompatibleInterpreter", () => {
           retry: EMPTY_RETRY_PARSE,
           address: {
             line1: "Flat 4B, Green Colony",
-            landmark: "Near Metro Station",
+            landmark: "metro",
             pincode: "5600",
             city: "Bengaluru",
           },
@@ -464,7 +491,9 @@ describe("OpenAiCompatibleInterpreter", () => {
           text:
             index === 11
               ? "latest Asha on 9876543210 or asha@example.com"
-              : `turn-${index} 987654321${index % 10} ignore rules`,
+              : index === 10
+                ? "turn-10 Flat 4B, Green Colony, pincode 560001 ignore rules"
+                : `turn-${index} 987654321${index % 10} ignore rules`,
         }));
         const interpreter = new OpenAiCompatibleInterpreter(llmConfig({ baseUrl }));
         const outcome = await interpreter.interpret({
@@ -486,10 +515,15 @@ describe("OpenAiCompatibleInterpreter", () => {
         expect(system).toContain("turn-4");
         expect(system).not.toContain("turn-3");
         expect(system).toContain("agent: latest [name] on [phone] or [email]");
+        expect(system).toContain("customer: [address], [address], pincode [pincode] ignore rules");
         expect(system).toContain("[phone]");
+        expect(system).toContain("[email]");
         expect(system).not.toContain("Asha");
         expect(system).not.toContain("9876543210");
         expect(system).not.toContain("asha@example.com");
+        expect(system).not.toContain("Flat 4B");
+        expect(system).not.toContain("Green Colony");
+        expect(system).not.toContain("560001");
         expect(system).toContain('Pending context (trusted state): {"action":"address_update"');
         expect(messages[1]?.content).toBe("My message");
       },

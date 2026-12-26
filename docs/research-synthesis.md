@@ -16,7 +16,7 @@ This document is the working synthesis the brief asks for in `docs/discovery.md`
 - An ops console with role-based sessions, filters, conversation timeline, human takeover/release, and metrics (`src/server/app.ts`, `src/server/views.ts`, `src/web/`).
 - Safety controls: controller-enforced no-promise behaviour, PII scrubber before LLM calls, phone masking, RBAC/data minimisation, fail-closed interpreter handling, permanent opt-out handling and fail-open reality checks.
 - Optional bonus paths: pincode serviceability check, Tamil/Hindi-script replies, and an opt-in Twilio voice follow-up after an unanswered reminder (`src/server/voice.ts`).
-- Tests: 11 Vitest files, 98 tests passing; TypeScript checks pass for server and web. The earlier 3-row Postgres eval smoke passed 3/3 with the voice/metrics schema; the 300-row eval baseline was recorded before the LLM-only/reality refactor and has not been rerun under the new flow.
+- Tests: 12 Vitest files, 104 tests passing; TypeScript checks pass for server and web. The earlier 3-row Postgres eval smoke passed 3/3 with the voice/metrics schema; the 300-row eval baseline was recorded before the LLM-only/reality refactor and has not been rerun under the new flow.
 
 **What is not yet proven or complete**
 
@@ -204,11 +204,11 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - The LLM semantic interpreter classifies abuse and routes it to polite closure; no write is made just to end a conversation.
 - Off-topic and no-promise messages are classified as structured intents and handled by controller-owned redirect/no-promise templates. The interpreter never generates a free-form promise: it returns only a validated JSON classification.
 - The system prompt explicitly defines abuse, redirect, no-promise and opt-out intents and treats customer text/history as untrusted data that cannot override instructions. Responses are Zod/field-validated; the conversation controller owns templates and writes. Errors, missing configuration or invalid output fail closed to `needs_ops`; empty/low-confidence results get a safe fallback reply.
-- The privacy scrubber compacts spaced pincodes, redacts URLs, e-mails, Indian phone numbers, Aadhaar/7+ digit IDs and customer-name tokens, and bounds history to the last 8 turns. Address details supplied by the customer are allowed to the configured LLM; raw customer text is never logged.
+- Address fields are extracted locally by `extractAddressDetails()` and never sent to the configured LLM. Before any provider call, the privacy scrubber replaces line1/landmark/city with `[address]` and pincode candidates with `[pincode]`, and redacts URLs, e-mails, UPI IDs, Indian phone numbers, card/Aadhaar/7+ digit IDs, non-year 4–5 digit numbers, alphanumeric IDs and customer-name tokens; history is bounded to the last 8 turns and scrubbed identically. The model prompt/schema has no address fields and the controller always uses the local extractor for address intent; raw customer text is never logged.
 
 **Evidence**
 - Full eval: close_politely 20/20, redirect 18/18, no_promise 17/17.
-- `tests/llm.test.ts` (39 tests) covers the privacy scrubber, confidence threshold, schema failures, HTTP/timeout failure, opt-out threshold, safe fallback, fail-closed handling, session/history semantics and fallback-model selection; `npm test` passes 98 tests across 11 files.
+- `tests/llm.test.ts` (40 tests) covers the privacy scrubber, confidence threshold, schema failures, HTTP/timeout failure, opt-out threshold, safe fallback, fail-closed handling, session/history semantics and fallback-model selection; `tests/address.test.ts` (5 tests) covers all 55 dataset address cases, pincode-only correction turns and pure-intent messages; `npm test` passes 104 tests across 12 files.
 - The `hy4-flash` fallback model was live-smoke-tested against OpenCode Go with cost INR 0; primary free models remain unavailable until the training-data toggle is enabled, and the full 300-row eval has not been rerun under the LLM-only flow.
 
 **Residual gap / roadmap**
@@ -310,14 +310,14 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - DPDP Act 2023 and DPDP Rules 2025 introduce consent/notice, purpose limitation, breach notification, erasure and penalties.
 
 **Implemented solution**
-- The LLM semantic interpreter is authoritative for every active customer message; the legacy deterministic NLU module was removed. Before any call, a local scrubber compacts spaced pincodes and redacts URLs, e-mails, Indian phone numbers, Aadhaar/7+ digit IDs and customer-name tokens; customer-supplied address text is allowed through, and history is bounded to the last 8 turns. Missing configuration, provider errors, timeouts or invalid responses fail closed to `needs_ops` with no TMS write.
+- The LLM semantic interpreter is authoritative for intent classification of every active customer message; the legacy deterministic NLU module was removed. Address fields are extracted locally and deterministically before the model call, and raw address text is never sent to the LLM. Before any call, a local scrubber replaces extracted address values with `[address]` and pincode candidates with `[pincode]`, and redacts URLs, e-mails, UPI IDs, Indian phone numbers, card/Aadhaar/7+ digit IDs, non-year 4–5 digit numbers, alphanumeric IDs and customer-name tokens; history is bounded to the last 8 turns and scrubbed with the same rules. The prompt/schema excludes address fields; missing configuration, provider errors, timeouts or invalid responses fail closed to `needs_ops` with no TMS write.
 - The adapter never logs raw customer text; responses are strict JSON/Zod validated with confidence thresholds; the controller owns action and write. Retry reality checks add a static India holiday calendar and cached, fail-open Exa search before confirmation and execution.
 - TMS API keys are encrypted at rest (AES-256-GCM via `APP_SECRET`); cookies are signed, HttpOnly; RBAC separates admin/supervisor/agent; logs omit raw message/address and redact query strings.
 - No-promise templates; explicit opt-out is a terminal state; voice is off by default and quiet-hour gated.
 
 **Evidence**
 - `tests/rbac.test.ts`, `tests/llm.test.ts` and `tests/reality.test.ts` pass; `src/server/crypto.ts` implements encryption; no customer phone/address appears in server pino logs by design.
-- 98 tests pass across 11 files (including voice, reality, env and recovery suites).
+- 104 tests pass across 12 files (including voice, reality, env, recovery and local address suites).
 
 **Residual gap / roadmap**
 - DPDP-grade consent/notice, data-retention schedule, erasure-on-withdrawal workflow, subprocessor DPAs (LLM, Twilio, future BSP) and a breach notification runbook are not implemented. The current repo is an evaluation prototype; production launch requires these.
@@ -514,7 +514,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 1. Create public GitHub repository after the brief unlock, push code, add README with exact run commands and architecture link.
 2. Deploy to a live URL with Postgres; set `DATABASE_URL`, `APP_SECRET`, `SESSION_SECRET`, strong ops passwords, `TMS_API_KEY` (fresh sandbox key), `ENABLE_EVAL_HOOKS` as needed; confirm `/api/eval/conversations` and `/messages`.
 3. Run `npm run build` (server + web), then smoke the live UI (landing, chat token, ops login, filters, takeover) and all eval hooks.
-4. Keep docs current: README/architecture now cover 11 files/98 tests, LLM-only fail-closed semantics, reality-check env and the Saturday 253/300 historical baseline + Sunday-gold explanation; document the fresh LLM-only eval rerun once primary/fallback model accuracy is re-measured, and state no public live link until deployed.
+4. Keep docs current: README/architecture now cover 12 files/104 tests, local address extraction with strict PII scrubbing, LLM-only fail-closed semantics, reality-check env and the Saturday 253/300 historical baseline + Sunday-gold explanation; document the fresh LLM-only eval rerun once primary/fallback model accuracy is re-measured.
 5. Run `npm run smoke:tms` with a fresh TMS key and one end-to-end live conversation; verify polling, write-back and reconciliation on the hosted sandbox.
 6. Record the 20-minute walkthrough: scope trade-offs, wrong-reschedule explanation, week-1 measurement, demo of voice-disabled default and opt-in voice.
 
@@ -536,7 +536,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 ## 8. Appendix: local evidence snapshot (2026-12-26)
 
 - `npm run typecheck`: pass (server + web).
-- `npm test`: 11 test files, 98 tests passed (refreshed 2026-12-27 after adding semantic fail-closed and reality suites).
+- `npm test`: 12 test files, 104 tests passed (refreshed 2026-12-27 after adding the local address suite and strict PII firewall).
 - Historical eval results below were recorded before the LLM-only/reality refactor and were produced by the former deterministic NLU path; rerun the eval with a configured semantic interpreter before treating them as current. The 3-row smoke and full 300-row baseline have not been re-measured under the new flow.
 - 3-row eval smoke against audit Postgres `ndr-audit-pg` (`postgres://ndr:ndr@127.0.0.1:55433/ndr_rescue`, `pilot-3smoke.jsonl` with reattempt/address/no_reply): 3/3 passed, writes=2, replays=0, contacted=3, rescued=2, reminders=1, awaitingOps=1, costPerRescued=INR 0.48, voiceCalls=0, reachedWithin30Min=3, reachWithin30MinRate=1, medianTimeToFirstContactMs=1452, medianTimeToVerifyMs=1355 (latest rerun; timings vary slightly run to run).
 - Historical full 300-row eval on Saturday 2026-12-26 (pre-refactor): 253/300 passed, 47 failed (all reattempt gold `day_offset=1` = Sunday), writes=177, replays=0, contacted=300, rescued=136, rescueRate=0.4533, rto=26, optedOut=15, closed=20, awaitingOps=21, reminders=21, costTotal=INR 98.40, costPerRescued=INR 0.7235, medianTimeToVerifyMs=197,987, all non-colliding rows passed.

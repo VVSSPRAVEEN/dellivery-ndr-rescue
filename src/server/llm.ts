@@ -10,6 +10,7 @@ import {
   SEMANTIC_INTENTS,
   classificationFromIntent,
   deriveRetryParse,
+  extractAddressDetails,
   resolveLanguage,
 } from "./understanding.js";
 import type {
@@ -91,47 +92,113 @@ export interface PiiScrubResult {
   readonly reasons: readonly string[];
 }
 
+export interface PiiScrubOptions {
+  readonly pendingAddress?: boolean;
+}
+
 const EMAIL_PATTERN = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}/giu;
 const URL_PATTERN = /\b(?:https?:\/\/|www\.)[^\s]+/gi;
+const UPI_PATTERN = /\b[\p{L}\p{N}._-]{2,}@[A-Za-z][A-Za-z0-9.-]{1,}\b/giu;
 const PHONE_PATTERN = /(?<!\d)(?:(?:\+?91|0)[\s.-]?)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)/g;
+const CARD_PATTERN = /(?<!\d)\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}(?!\d)/g;
 const AADHAAR_PATTERN = /(?<!\d)\d{4}[ -]\d{4}[ -]\d{4}(?!\d)/g;
 const LONG_DIGIT_PATTERN = /(?<!\d)\d{7,}(?!\d)/g;
-const PINCODE_COMPACT_PATTERN = /(?<!\d)(\d{3})[ \t-](\d{3})(?!\d)/g;
+const ID_PATTERN = /\b(?=[A-Z0-9-]{8,}\b)(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*\d)[A-Z0-9-]+\b/gi;
+const PINCODE_LABEL_SCRUB =
+  /((?:\b(?:pin\s*code|pincode|pin|postal\s*code|zip(?:\s*code)?)\b|(?:पिन\s*कोड|पिनकोड|पिन|பின்கோடு))\s*(?:is|hai|है|:|-)?\s*)(?:[1-9][0-9]{2}[ -][0-9]{3}|[0-9]{4,7})(?!\d)/giu;
+const SPACED_PINCODE_PATTERN = /(?<!\d)[1-9]\d{2}[ -]\d{3}(?!\d)/g;
+const SIX_DIGIT_PATTERN = /(?<!\d)[1-9]\d{5}(?!\d)/g;
+const FIVE_DIGIT_PATTERN = /(?<!\d)\d{5}(?!\d)/g;
+const FOUR_DIGIT_PATTERN = /(?<!\d)\d{4}(?!\d)/g;
+const NAME_INTRO_PATTERN =
+  /((?:my\s+name\s+is|mera\s+naam(?:\s+hai)?|मेरा\s+नाम(?:\s+है)?|என்\s+பெயர்)\s+)([\p{L}][\p{L}.'-]*(?:\s+[\p{L}][\p{L}.'-]*)?)/giu;
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function scrubForLlm(rawText: string, customerName: string | null = null): PiiScrubResult {
+export function scrubForLlm(
+  rawText: string,
+  customerName: string | null = null,
+  options: PiiScrubOptions = {},
+): PiiScrubResult {
   const redactions: string[] = [];
   let text = rawText.normalize("NFKC").replace(/\s+/g, " ").trim();
+  const address = extractAddressDetails(text, {
+    customerName,
+    pendingAddress: options.pendingAddress === true,
+  });
 
-  const compacted = text.replace(PINCODE_COMPACT_PATTERN, "$1$2");
-  if (compacted !== text) {
-    text = compacted;
-    redactions.push("pincode_compacted");
-  }
+  const note = (label: string): void => {
+    if (!redactions.includes(label)) redactions.push(label);
+  };
 
   const scrubPattern = (pattern: RegExp, token: string, label: string): void => {
     pattern.lastIndex = 0;
     const next = text.replace(pattern, token);
     if (next !== text) {
       text = next;
-      if (!redactions.includes(label)) redactions.push(label);
+      note(label);
     }
   };
 
+  let maskedAddress = false;
+  const redactLiteral = (value: string | null): void => {
+    if (value === null) return;
+    const cleaned = value.trim();
+    if (cleaned.length < 2) return;
+    const pattern = new RegExp(escapeRegex(cleaned), "giu");
+    const next = text.replace(pattern, "[address]");
+    if (next !== text) {
+      text = next;
+      maskedAddress = true;
+    }
+  };
+  if (address.line1 !== null) {
+    for (const part of address.line1.split(", ")) redactLiteral(part);
+  }
+  redactLiteral(address.landmark);
+  redactLiteral(address.city);
+  if (maskedAddress) note("address");
+
   scrubPattern(URL_PATTERN, "[link]", "url");
   scrubPattern(EMAIL_PATTERN, "[email]", "email");
+  scrubPattern(UPI_PATTERN, "[payment]", "payment");
   scrubPattern(PHONE_PATTERN, "[phone]", "phone");
+  scrubPattern(CARD_PATTERN, "[number]", "number");
   scrubPattern(AADHAAR_PATTERN, "[number]", "number");
   scrubPattern(LONG_DIGIT_PATTERN, "[number]", "number");
+  scrubPattern(ID_PATTERN, "[id]", "id");
+
+  const labeledPincode = text.replace(PINCODE_LABEL_SCRUB, "$1[pincode]");
+  if (labeledPincode !== text) {
+    text = labeledPincode;
+    note("pincode");
+  }
+  scrubPattern(SPACED_PINCODE_PATTERN, "[pincode]", "pincode");
+  scrubPattern(SIX_DIGIT_PATTERN, "[pincode]", "pincode");
+  scrubPattern(FIVE_DIGIT_PATTERN, "[number]", "number");
+  FOUR_DIGIT_PATTERN.lastIndex = 0;
+  const fourDigits = text.replace(FOUR_DIGIT_PATTERN, (value) => {
+    const numeric = Number(value);
+    return numeric >= 1900 && numeric <= 2099 ? value : "[number]";
+  });
+  if (fourDigits !== text) {
+    text = fourDigits;
+    note("number");
+  }
+
+  const namesIntro = text.replace(NAME_INTRO_PATTERN, (_whole, prefix: string) => `${prefix}[name]`);
+  if (namesIntro !== text) {
+    text = namesIntro;
+    note("name");
+  }
 
   if (customerName !== null && customerName.trim() !== "") {
     const tokens = customerName
       .trim()
       .split(/\s+/)
-      .filter((token) => token.length >= 3 && /\p{L}/u.test(token));
+      .filter((token) => token.length >= 2 && /\p{L}/u.test(token));
     let maskedName = false;
     for (const token of tokens) {
       const pattern = new RegExp(
@@ -144,7 +211,7 @@ export function scrubForLlm(rawText: string, customerName: string | null = null)
         maskedName = true;
       }
     }
-    if (maskedName) redactions.push("name");
+    if (maskedName) note("name");
   }
 
   return { allowed: true, text, redactions, reasons: [] };
@@ -168,8 +235,9 @@ function isDisruptionKind(value: string): value is DisruptionKind {
 
 function scrubHistory(input: LlmInterpretInput): readonly string[] {
   const lines: string[] = [];
+  const pendingAddress = input.pendingAction === "address_update";
   for (const turn of input.recentMessages.slice(-8)) {
-    const scrubbed = scrubForLlm(turn.text, input.customerName).text;
+    const scrubbed = scrubForLlm(turn.text, input.customerName, { pendingAddress }).text;
     if (scrubbed === "") continue;
     const clipped = scrubbed.length > 500 ? `${scrubbed.slice(0, 499)}…` : scrubbed;
     lines.push(`${turn.role}: ${clipped}`);
@@ -237,11 +305,12 @@ function buildSystemPrompt(input: LlmInterpretInput): string {
     "- Detect the language of the latest customer message: en (English), hi (Devanagari Hindi), hinglish (romanized Hindi), ta (Tamil). For short confirmations such as yes/no/ok, keep the current conversation language unless clearly written in Hindi or Tamil.",
     "- For reattempt only: return dateIso as YYYY-MM-DD using the dates above. Resolve today/tomorrow/day-after/weekday words to a concrete date. If the customer names a weekday, use the next occurrence (including today) unless they say next; if the resulting date is outside today through the next 3 days, still return dateIso and set rangeOutOfRange true. For vague out-of-range timing (next week/month) with no date, set dateIso null and rangeOutOfRange true. If no day is given, dateIso null and rangeOutOfRange false.",
     "- For reattempt only: slot is morning (subah), afternoon (dopahar), or evening (shaam/raat/night) when mentioned; otherwise null. For every non-reattempt intent: dateIso null, rangeOutOfRange false, slot null.",
-    "- For address only: extract just the address details supplied in the latest message. Do not invent or copy details the customer did not provide. line1 is house/building and street, landmark is the nearby landmark, pincode is digits exactly as given (even if not 6 digits, so the system can validate it), city is the city/locality name if given. Missing fields must be null. For non-address intents, address must be null.",
+    "- Personal data in the message and history may appear as placeholders such as [name], [phone], [email], [link], [payment], [number], [id], [address], [pincode]. They are redacted values. Never guess, reconstruct, or output the original values. Treat [address] and [pincode] as evidence of address details for the address intent.",
+    "- Do not extract or return address fields. Address details are handled locally outside the model. Return only the fields in the schema.",
     "- For disruptions: include a hint only if the message says delivery may be affected by a holiday, festival, strike/bandh, or weather event such as cyclone/heavy rain/flood. kind must be holiday, festival, strike, weather, or other. Include dateIso only when the message states or clearly implies a date for the disruption; otherwise null. Include city only when stated; otherwise null. Do not invent disruptions, and return an empty array when none are mentioned.",
     "- Confidence is your calibrated probability from 0.0 to 1.0 that the chosen intent is correct. Use unknown with low confidence if unsure.",
     "- Return ONLY a JSON object, with no markdown or prose, matching this schema:",
-    '{"intent":"reattempt|address|prepaid|rto|opt_out|abuse|redirect|no_promise|affirmative|negative|unknown","confidence":0.0,"language":"en|hi|hinglish|ta","dateIso":"YYYY-MM-DD"|null,"rangeOutOfRange":false,"slot":"morning"|"afternoon"|"evening"|null,"address":{"line1":string|null,"landmark":string|null,"pincode":string|null,"city":string|null}|null,"disruptions":[{"kind":"holiday|festival|strike|weather|other","dateIso":"YYYY-MM-DD"|null,"city":string|null}]}',
+    '{"intent":"reattempt|address|prepaid|rto|opt_out|abuse|redirect|no_promise|affirmative|negative|unknown","confidence":0.0,"language":"en|hi|hinglish|ta","dateIso":"YYYY-MM-DD"|null,"rangeOutOfRange":false,"slot":"morning"|"afternoon"|"evening"|null,"disruptions":[{"kind":"holiday|festival|strike|weather|other","dateIso":"YYYY-MM-DD"|null,"city":string|null}]}',
   ].join("\n");
 }
 
@@ -252,7 +321,6 @@ const llmResponseSchema = z.object({
   dateIso: z.unknown().optional(),
   rangeOutOfRange: z.unknown().optional(),
   slot: z.unknown().optional(),
-  address: z.unknown().optional(),
   disruptions: z.unknown().optional(),
 });
 
@@ -314,34 +382,6 @@ function parseBooleanField(value: unknown): { readonly valid: boolean; readonly 
 
 function cleanText(value: string): string {
   return value.trim().replace(/\s+/g, " ");
-}
-
-function parseAddressField(value: unknown): { readonly valid: boolean; readonly address: AddressParse } {
-  if (value === null || value === undefined) return { valid: true, address: EMPTY_ADDRESS };
-  if (typeof value !== "object" || Array.isArray(value)) {
-    return { valid: false, address: EMPTY_ADDRESS };
-  }
-  const record = value as Record<string, unknown>;
-  const limits = { line1: 500, landmark: 200, pincode: 20, city: 120 } as const;
-  const keys = ["line1", "landmark", "pincode", "city"] as const;
-  const parsed: { line1: string | null; landmark: string | null; pincode: string | null; city: string | null } = {
-    line1: null,
-    landmark: null,
-    pincode: null,
-    city: null,
-  };
-  for (const key of keys) {
-    const field = record[key];
-    if (field === null || field === undefined) {
-      parsed[key] = null;
-      continue;
-    }
-    if (typeof field !== "string") return { valid: false, address: EMPTY_ADDRESS };
-    const cleaned = cleanText(field);
-    if (cleaned.length > limits[key]) return { valid: false, address: EMPTY_ADDRESS };
-    parsed[key] = cleaned === "" ? null : cleaned;
-  }
-  return { valid: true, address: parsed };
 }
 
 function parseDisruptions(value: unknown): {
@@ -423,10 +463,16 @@ export class OpenAiCompatibleInterpreter implements SemanticInterpreter {
     if (this.#config.apiKey.trim() === "") {
       return { kind: "skipped", reason: "unconfigured" };
     }
-    const scrub = scrubForLlm(input.text, input.customerName);
+    const scrub = scrubForLlm(input.text, input.customerName, {
+      pendingAddress: input.pendingAction === "address_update",
+    });
     if (scrub.text.trim() === "") {
       return { kind: "skipped", reason: "empty_message" };
     }
+    const localAddress = extractAddressDetails(input.text, {
+      customerName: input.customerName,
+      pendingAddress: input.pendingAction === "address_update",
+    });
 
     const controller = new AbortController();
     let timedOut = false;
@@ -529,18 +575,11 @@ export class OpenAiCompatibleInterpreter implements SemanticInterpreter {
             todayIso: input.todayIso,
           })
         : EMPTY_RETRY;
-    let address: AddressParse = EMPTY_ADDRESS;
-    if (raw.intent === "address") {
-      const parsedAddress = parseAddressField(raw.address);
-      if (!parsedAddress.valid) {
-        return { kind: "skipped", reason: "invalid_response" };
-      }
-      address = parsedAddress.address;
-    }
     const parsedDisruptions = parseDisruptions(raw.disruptions);
     if (!parsedDisruptions.valid) {
       return { kind: "skipped", reason: "invalid_response" };
     }
+    const address: AddressParse = raw.intent === "address" ? localAddress : EMPTY_ADDRESS;
     const classification = classificationFromIntent(raw.intent, { retry, address });
     const totalTokens = completion.totalTokens;
     const costInr = (totalTokens / 1000) * this.#config.costPer1kTokensInr;
