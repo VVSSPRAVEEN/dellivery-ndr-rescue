@@ -170,6 +170,17 @@ describe("LLM privacy firewall (scrubForLlm)", () => {
     expect(ids.text).not.toContain("123456789");
     expect(ids.text).toContain("[number]");
     expect(ids.redactions).toContain("number");
+
+    const payment = scrubForLlm("Pay via UPI to asha@okhdfcbank");
+    expect(payment.allowed).toBe(true);
+    expect(payment.text).toBe("Pay via UPI to [payment]");
+    expect(payment.redactions).toContain("payment");
+
+    const awb = scrubForLlm("AWB DLV717C100001 is delayed");
+    expect(awb.allowed).toBe(true);
+    expect(awb.text).toBe("AWB [id] is delayed");
+    expect(awb.text).not.toContain("DLV717C100001");
+    expect(awb.redactions).toContain("id");
   });
 
   it("redacts names, addresses, landmarks, cities and valid or invalid pincodes", () => {
