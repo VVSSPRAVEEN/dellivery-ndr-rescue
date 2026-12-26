@@ -72,7 +72,13 @@ services:
       - key: HANDOFF_DELAY_MS
         value: "1800000"
       - key: VOICE_CALLS_ENABLED
-        value: "false"
+        value: "true"
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
 
 databases:
   - name: dellivery-ndr-rescue-db
