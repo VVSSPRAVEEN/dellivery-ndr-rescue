@@ -1,0 +1,58 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ndr
+      POSTGRES_PASSWORD: ndr
+      POSTGRES_DB: ndr_rescue
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ndr -d ndr_rescue"]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - ndr_pgdata:/var/lib/postgresql/data
+    ports:
+      - "55432:5432"
+
+  app:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgres://ndr:ndr@db:5432/ndr_rescue
+      TMS_BASE: https://d2fx6o52qv8n2b.cloudfront.net
+      TMS_API_KEY: ${TMS_API_KEY:-}
+      TMS_POLL_API_KEYS: ${TMS_POLL_API_KEYS:-}
+      TMS_NDR_POLL_ENABLED: ${TMS_NDR_POLL_ENABLED:-true}
+      TMS_NDR_POLL_STATUS: ${TMS_NDR_POLL_STATUS:-open}
+      TMS_NDR_POLL_INTERVAL_MS: ${TMS_NDR_POLL_INTERVAL_MS:-60000}
+      TMS_NDR_POLL_MAX_PAGES: ${TMS_NDR_POLL_MAX_PAGES:-100}
+      TMS_RATE_LIMIT_PER_MINUTE: 24
+      TMS_REQUEST_TIMEOUT_MS: 6000
+      ENABLE_EVAL_HOOKS: "true"
+      APP_SECRET: ${APP_SECRET:-dellivery-local-app-secret-change-me}
+      OPS_ADMIN_USERNAME: ${OPS_ADMIN_USERNAME:-admin}
+      OPS_ADMIN_NAME: ${OPS_ADMIN_NAME:-Ops Admin}
+      OPS_PASSWORD: ${OPS_PASSWORD:-dellivery-demo}
+      OPS_SUPERVISOR_USERNAME: ${OPS_SUPERVISOR_USERNAME:-supervisor}
+      OPS_SUPERVISOR_NAME: ${OPS_SUPERVISOR_NAME:-Support Supervisor}
+      OPS_SUPERVISOR_PASSWORD: ${OPS_SUPERVISOR_PASSWORD:-dellivery-supervisor}
+      OPS_AGENT_USERNAME: ${OPS_AGENT_USERNAME:-agent}
+      OPS_AGENT_NAME: ${OPS_AGENT_NAME:-Support Agent}
+      OPS_AGENT_PASSWORD: ${OPS_AGENT_PASSWORD:-dellivery-agent}
+      SESSION_SECRET: ${SESSION_SECRET:-dellivery-local-session-secret-change-me}
+      COOKIE_SECURE: "false"
+      REMINDER_DELAY_MS: ${REMINDER_DELAY_MS:-1800000}
+      HANDOFF_DELAY_MS: ${HANDOFF_DELAY_MS:-1800000}
+      SCHEDULER_INTERVAL_MS: 1000
+      OUTBOUND_MESSAGE_COST_INR: 0.12
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  ndr_pgdata:

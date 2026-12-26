@@ -1,0 +1,47 @@
+{
+  "name": "dellivery-ndr-rescue",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dellivery NDR Rescue — multilingual chat agent, verified TMS write-back, and operations console",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server/index.ts",
+    "dev:web": "vite",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "build": "npm run build:server && npm run build:web",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "start": "node dist/server/index.js",
+    "worker": "node dist/server/worker.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval:pilot": "tsx scripts/eval-pilot.ts",
+    "smoke:tms": "tsx scripts/smoke-tms.ts"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/static": "^11.0.0",
+    "fastify": "^5.2.1",
+    "pg": "^8.13.1",
+    "pino": "^9.6.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "undici": "^7.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.1",
+    "@types/pg": "^8.11.10",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "pino-pretty": "^13.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^5.1.2"
+  }
+}

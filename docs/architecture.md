@@ -1,0 +1,150 @@
+# Architecture and operations
+
+## Runtime topology
+
+```
+Browser
+  ├─ /                 React landing page (Vite build in dist/web)
+  ├─ /chat/:token      customer chat (capability URL, no login)
+  └─ /ops              ops console (signed HTTP-only session cookie)
+        │
+        ▼
+Fastify API (src/server/app.ts)
+  ├─ RBAC/auth (auth.ts, config.ts)
+  ├─ conversation service (conversation.ts, nlu.ts, templates.ts)
+  ├─ optional semantic fallback (llm.ts → OpenAI-compatible / OpenCode Go)
+  ├─ optional voice follow-up (voice.ts → Twilio Calls API, disabled by default)
+  ├─ NDR feed poller (ndr-poller.ts, tms.ts)
+  ├─ write-back service (writeback.ts, tms.ts, rate-limit.ts)
+  ├─ scheduler: reminders, handoffs, leased write-intent recovery (scheduler.ts)
+  └─ Postgres store (store.ts, db.ts, db/schema.sql)
+        │
+        ▼
+TMS sandbox / production API
+```
+
+Single-process Node server in production (`dist/server/index.js`), with an optional separate worker entry (`dist/server/worker.js`). Each process can run the scheduler (reminders, handoffs, and write-intent recovery) and the poller when `TMS_API_KEY` / `TMS_POLL_API_KEYS` are configured. Concurrent pollers and workers are safe: conversation creation is serialized per normalized AWB with a Postgres advisory transaction lock, and write intents are claimed with leases. Postgres holds conversations, messages, timeline events, write intents, brand rules, rate-limit events, and the cost ledger.
+
+## Conversation lifecycle
+
+The service is designed around a small, explicit state machine:
+
+1. **Load** — `NdrPoller` sweeps the paginated TMS NDR feed (`status=open|closed`, 50/page, following `next_page`), deduplicates by AWB, and creates conversations directly from feed records without an N+1 read per AWB. An admin can also call `POST /api/pilot/load` with AWB + TMS API key (returns `409` if that AWB already exists), or evaluation can use the gated hooks (eval intentionally bypasses dedupe for repeat runs). Poller/pilot ingestion calls `Store.createConversationIfAbsent`: a transaction takes `pg_advisory_xact_lock(hashtextextended('awb-ingest:' || normalizedAwb, 0))`, checks `UPPER(BTRIM(awb))`, and inserts only if absent. Each newly created conversation caches brand config, picks a supported language, stores an encrypted TMS key, sends a failure-reason-aware greeting, and sets a reminder due time; duplicate ingestion returns the existing conversation without a second greeting, cost entry, or timeline event.
+2. **Greet** — customer opens `/chat/:token`; initial greeting is already a message row.
+3. **Collect intent** — deterministic NLU detects intent (reattempt, address update, prepaid, RTO, opt-out, or human handoff) and extracts slots. Missing slots are collected one at a time; the customer must explicitly confirm before any write. When deterministic NLU returns `unknown` and `LLM_API_KEY` is configured, an optional semantic fallback classifies the message (see below) and feeds the same state machine.
+4. **Write** — `Writeback.execute` creates/reuses an idempotent intent keyed by AWB + action + canonical payload. It claims the intent with a 10-minute lease (`claimWriteIntent` uses `state='in_progress'` and `next_retry_at = NOW() + lease`), so a competing worker gets an in-progress/retry-scheduled result instead of sending a duplicate write. It pre-checks TMS state, validates pincodes for address updates, writes with `Idempotency-Key`, verifies response/state, and reconciles unknown outcomes by re-reading the shipment. A `409` response is not retried; the intent reconciles the desired state and confirms if already applied, otherwise records a `conflict` with the competing next attempt when available. Unverified, failed-with-retry, and precheck-unavailable writes schedule exponential backoff (30 seconds doubling, capped at 15 minutes).
+5. **Verify, close, and recover** — only a verified state marks the conversation `rescued` (or `rto` / `opted_out` / `closed`). Unverified writes stay in `unknown` / retryable states. Every scheduler tick calls `ConversationService.reconcileDueWriteIntents`, which re-executes due `unknown`/`failed`/`pending` intents and stale `in_progress` leases. Recovery holds the conversation lock, updates status/timeline, sends no customer message, moves failed/conflicting recovery to `needs_ops`, and skips terminal conversations (`CONVERSATION_TERMINAL`). Terminal conversations are locked for ops actions.
+6. **Ops support** — a customer asking for a human or a failed automation hands off to `needs_ops`; an agent can reply/take over, flag/unflag, or release back to automation. All actions add timeline events with actor + actor role.
+7. **Follow-up** — the scheduler sends one reminder to non-responders, escalates to ops after a handoff delay, optionally places one voice follow-up when enabled, and reconciles due write intents; all timings/config are configurable. See "Optional voice follow-up" below.
+
+Statuses: `open`, `needs_ops`, `rescued`, `rto`, `opted_out`, `closed`. Terminal outcomes are locked from ops mutation.
+
+## Optional LLM semantic fallback
+
+`src/server/llm.ts` provides a provider-agnostic semantic fallback for turns the deterministic NLU cannot classify. It is off unless `LLM_API_KEY` is set (and `LLM_ENABLED` is not `false`). Two places construct it, `index.ts` and `worker.ts`, and pass it to `ConversationService`; the eval harness and tests keep it disabled unless explicitly wired.
+
+- **Trigger** — only after deterministic `classifyIntent()` returns `unknown`, and only for active conversations (`open`/`needs_ops` replies are excluded where no customer reply is produced). Deterministic opt-out, abuse, redirect and retry parsing always win first.
+- **Provider** — any OpenAI-compatible `POST {LLM_BASE_URL}/chat/completions` endpoint. Defaults target OpenCode Go (`https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`). Requests send the `x-opencode-session` header (the conversation id), an identifying `User-Agent`, and `Authorization: Bearer <LLM_API_KEY>`; override `LLM_BASE_URL` and `LLM_MODEL` for other providers. GitHub Models is retired (July 30, 2026) and is not used.
+- **Privacy firewall** — before any network call, `scrubForLlm()` blocks messages that look like addresses (English/Hindi/Tamil keywords) or contain 6+ digit runs / phone-shaped numbers. Allowed messages are normalised, e-mails and URLs are replaced with `[email]` / `[link]`, long digit runs with `[number]`, and customer name tokens with `[name]`. Raw customer text is never logged by the adapter; errors log only the error name and HTTP status.
+- **Prompt and validation** — the system prompt carries only the IST date/weekday, the customer's selected language, the pending action name, and the intent rubric. Customer text is passed as untrusted user content. The response must be a JSON object (`response_format: json_object`) validated by Zod: `intent` in {reattempt, address, prepaid, rto, opt_out, redirect, no_promise, affirmative, negative, unknown}, optional integer `dayOffset`, optional `slot` (morning/afternoon/evening), and `confidence` in [0,1]. `unknown`, malformed JSON, or confidence below `LLM_MIN_CONFIDENCE` (default 0.7; 0.8 minimum for `opt_out`) is ignored. Timeouts abort and fall back to deterministic replies.
+- **Control boundary** — a classified intent is converted into the same `MessageClassification` shape the deterministic NLU returns, then `#processFlow` handles it. The LLM can never write to TMS or send a reply directly; confirmation, slot validation, pincode checks, brand rules, idempotency and write-back verification are unchanged. Retry offsets flow through `advanceRetryForToday`, including Sunday/out-of-range rejection.
+- **Observability and cost** — each attempted fallback adds an `llm_fallback` timeline event (`classified` / `skipped` with reason / `error` with error name and status; no PII). Successful calls record `total_tokens` and, when `LLM_COST_PER_1K_TOKENS_INR` > 0, a `llm_inference` cost-ledger entry so the cost dashboard includes model spend.
+
+## Optional voice follow-up
+
+`src/server/voice.ts` provides a Twilio outbound-call adapter for the optional bonus path. It is off unless `VOICE_CALLS_ENABLED=true` and `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` are set. `buildVoiceCaller(config)` returns `null` otherwise, so the default mandatory flow remains "one reminder, then ops handoff".
+
+- **Trigger** — `ConversationService.escalateHandoffIfDue` only considers voice after the reminder was sent, the handoff is due, the customer has not replied since the reminder, and `voice_called_at` is still null.
+- **Skip rules** — invalid Indian mobile numbers and quiet hours (`VOICE_QUIET_START_HOUR` to `VOICE_QUIET_END_HOUR`, default 21:00–09:00 IST) skip the call and hand off to ops immediately. A Twilio failure also hands off immediately (`voice_failed`). The timeline records `voice_call_skipped` or `voice_call_failed` with no PII beyond the reason/code.
+- **Single call** — a successful `initiated` result writes `voice_called_at` (database column on `conversations`), adds a `voice_call` timeline event, records `VOICE_CALL_COST_INR` if non-zero, and moves `handoff_due_at` by `VOICE_FOLLOWUP_DELAY_MS` (default 10 minutes). If still unanswered at the next due tick, handoff uses reason `no_response_after_voice_followup` and never redials; a post-reminder customer reply, opt-out, takeover or terminal state blocks the call path.
+- **TwiML** — `buildVoiceTwiml(language, text)` produces XML-escaped `<Response><Say ...>...</Say><Hangup/></Response>` using `en-IN` + `Google.en-IN-Standard-A`, `hi-IN` + `Google.hi-IN-Standard-A` (also used for Hinglish), or `ta-IN` + `Google.ta-IN-Standard-C`. `renderVoiceReminder` is a short prompt directing the customer back to chat and makes no offer/refund/discount promise.
+- **Twilio request** — `TwilioVoiceCaller` calls `POST {apiBaseUrl}/2010-04-01/Accounts/{AccountSid}/Calls.json` with Basic Auth and form fields `To`, `From`, `Twiml`, default 8s timeout. Failures return `TWILIO_HTTP_<status>`, `TWILIO_TIMEOUT`, or `TWILIO_NETWORK_ERROR`; an unexpected thrown caller is recorded as `VOICE_CALLER_ERROR`.
+- **Evidence and gaps** — `tests/voice.test.ts` covers normalization, TwiML, quiet hours, credentials, Twilio request/error handling, single-call handoff, skip cases and voice-disabled fallback. Live Twilio is not verified; before enabling in a pilot, add separate call opt-in, TRAI/DND classification review, status callbacks, and real per-call cost accounting. The current implementation has no call recording or transcript.
+
+## Pilot data and source analysis
+
+Sources inspected: `pilot/client_brief.md`, `pilot/kickoff_transcript.md`, `pilot/README.md`, the 2,000-row `ndr_events.jsonl`, the 300-row `sample_conversations.jsonl`, and the TMS sandbox docs at `https://d2fx6o52qv8n2b.cloudfront.net/`.
+
+- **NDR feed profile**: 2,000 unique AWBs/NDR ids, 10 brands, 10 cities, 790 pincodes, all COD, attempt number 1 or 2, attempted times spanning five days. Reason codes: `CUSTOMER_NOT_REACHABLE` 757, `ADDRESS_ISSUE` 462, `FUTURE_DELIVERY_REQUESTED` 270, `CUSTOMER_REFUSED` 266, `COD_NOT_READY` 245. Courier remarks include phone off, cash not ready, refused/not ordered, asked to come later, and house/landmark/pincode problems. Preferred language is `hi` 675, null 613, `en` 452, `ta` 260.
+- **Conversation eval profile**: 300 rows; languages `en` 94, `hinglish` 88, `hi` 69, `ta` 49; 5 brands. Gold actions: reattempt 97, address update 55, prepaid 31, RTO 26, no reply 21, polite close 20, redirect 18, no-promise 17, opt-out 15. Turns are at most 3: 21 no-reply, 70 one-turn, 198 two-turn, 11 three-turn conversations. Eleven address cases initially give a 5-digit pincode and then correct it to 6 digits; landmarks include SBI ATM, Reliance Fresh, Hanuman temple and Government school.
+- **TMS API profile**: `GET /v1/ndr?status=open|closed&page=1&per_page=50` with `next_page: null` at the end; `?awb=` for a single shipment; `30 requests/min per key` with `429 + Retry-After`; flaky 5xx; `Idempotency-Key` on writes; re-attempt dates today to 3 days ahead (IST, no Sunday); pincode serviceability endpoint.
+- **Solution mapping**:
+  - Paginated feed ingestion must poll because the brief says webhooks drop events and the feed is 40 pages → `NdrPoller` + `TmsClient.iterNdrPages` with single-flight runs and AWB deduplication.
+  - Reason codes drive five localized opening variants in `templates.ts`; generic fallback remains for unknown reasons.
+  - Deterministic multilingual NLU handles the 140 unique customer turns, mixed-script turns, invalid-to-valid pincode repair, and explicit confirmation before any write.
+  - One reminder then ops handoff covers no-reply rows; STOP/OPT_OUT, abuse closure, no-promise, and redirect paths cover the remaining gold behaviours.
+  - Default brand rules permit all four languages and four configurable actions; admin updates remain per brand. Allowed actions are checked before each write flow, tone selects the branded greeting prefix, and turn-level language detection is constrained to the brand's configured languages.
+
+## RBAC and data minimisation
+
+Roles are defined in `src/shared/domain.ts` and configured as named accounts in `src/server/config.ts`. `src/server/auth.ts` issues a signed cookie containing only subject, role, and display name; `getOpsSession` re-resolves the account from server configuration, so changing a role or removing an account invalidates stale claims.
+
+Enforcement happens in three layers:
+
+1. **UI** — `OpsPage` reads capabilities from `/api/auth/me`; controls for forbidden actions are not rendered and brand rules open read-only.
+2. **Route authorization** — `requireCapability(...)` pre-handlers return `401` / `403` and audit denied attempts.
+3. **Response shaping** — `audienceForUser` in `app.ts` feeds `opsDetail` / `opsMetrics` in `views.ts`:
+   - `metrics:financial` gates cost totals (`costTotalInr`, `costPerRescuedInr`, `rescuedCostInr`) and the detail `cost` ledger.
+   - `writeback:inspect` gates `idempotencyKey` and `payload` on write intents.
+   - `conversation:share` gates `chatPath` (the customer chat capability URL).
+
+Why this shape:
+
+- Least privilege: support agents need conversation operations and operational metrics, not unit economics, internal write payloads, or the ability to redistribute customer chat links.
+- Server-side minimization follows OWASP's excessive-data-exposure guidance: hiding a field in React is not a control; the API must not serialize it for lower roles.
+- Auditability: `auditEvent` logs `actor`, `role`, `action`, and `resource` for login, logout, denied authorization, pilot load, brand update, takeover, flag/unflag, and release. Ops timeline events carry `actor` and `actor_role`.
+
+Limitations: accounts are environment-configured demo/local accounts, not an external identity provider. There is no per-user password hashing, MFA, or account-management UI. Put the service behind TLS and `COOKIE_SECURE=true`, replace all default passwords, and integrate an IdP / SSO before a real deployment.
+
+## Flow metrics
+
+`Store.getMetrics` computes, in a small number of aggregate SQL queries:
+
+- `total`: all conversations.
+- `contacted`: `first_contacted_at IS NOT NULL`.
+- `engaged`: `last_user_at IS NOT NULL`.
+- `rescued`: `status = 'rescued'`.
+- `rto`, `optedOut`, `closed`: corresponding terminal statuses.
+- `awaitingOps`: `status = 'needs_ops' OR needs_ops = TRUE`.
+- `takeover`: `takeover = TRUE`.
+- `reminders`: `reminder_sent_at IS NOT NULL`.
+- `voiceCalls`: `voice_called_at IS NOT NULL` (initiated calls only).
+- `active`: contacted and not in a terminal status.
+- `reachedWithin30Min`: conversations with `first_contacted_at` at or before 1,800 seconds from `COALESCE(ndr_attempted_at, created_at)`.
+- `reachWithin30MinRate`: `reachedWithin30Min / total` (all conversations are the denominator, so uncontacted conversations count as misses).
+- `outcomes`: rescued conversations grouped by final `outcome_action`.
+- `intentStates`: all write intents grouped by state.
+- `medianTimeToFirstContactMs`: median of `first_contacted_at - COALESCE(ndr_attempted_at, created_at)`.
+- `medianTimeToVerifyMs`: median of `outcome_verified_at - COALESCE(ndr_attempted_at, created_at)` for verified conversations (both differences are clamped at zero).
+- Financial fields: total cost ledger, rescued-chat cost, and cost per rescued chat (estimated from configured message/LLM/voice rates, not actual provider invoices).
+
+The UI flow map uses conversation counts for the funnel (`total → contacted → engaged → rescued`) and labels queues separately. Confirmed write-back intents are shown in the footnote because one conversation may perform more than one verified write.
+
+## Deployment
+
+`docker compose up --build` starts `postgres:16-alpine` and the app. The app waits for Postgres, runs idempotent SQL migrations from `db/schema.sql`, backfills legacy `PRECHECK_UNAVAILABLE` failures with `next_retry_at = NOW()`, starts the scheduler, and listens on port 3000. The schema includes `idx_conversations_awb_normalized` on `UPPER(BTRIM(awb))` for dedupe lookup.
+
+If running `dist/server/worker.js` as a separate process, either leave the web process's scheduler enabled (leased write intents and advisory-locked dedupe make overlapping workers safe) or set `RUN_SCHEDULER=false` on the web process for a single scheduled writer. TMS feed polling is single-flight within one process; multiple processes remain safe because of atomic AWB dedupe.
+
+Health check: `GET /api/health` runs `SELECT 1`.
+
+Production checklist:
+
+- Replace `APP_SECRET`, `SESSION_SECRET`, and all default console passwords.
+- Set `COOKIE_SECURE=true` behind HTTPS.
+- Set `ENABLE_EVAL_HOOKS=false` in production (the eval endpoints are unauthenticated by design for evaluation harnesses).
+- Restrict TMS API keys to the sandbox / tenant required for the deployment. Set `TMS_API_KEY` or `TMS_POLL_API_KEYS` to ingest the feed; keep `TMS_RATE_LIMIT_PER_MINUTE` at or below the TMS limit of 30/minute.
+- Back up Postgres (`ndr_pgdata` volume) and monitor write intents in `unknown` / `failed` / `in_progress` states. Due and stale intents are recovered by the scheduler, but repeated `PRECHECK_UNAVAILABLE` or conflicts should be investigated; terminal conversations intentionally stop automatic retries.
+- Set `TMS_NDR_POLL_STATUS=closed` only when intentionally reviewing closed NDRs; normal rescue ingestion uses `open`.
+- LLM fallback is optional: leave `LLM_API_KEY` empty to run fully deterministic. If enabled, set `LLM_BASE_URL` / `LLM_MODEL` for your provider, set `LLM_COST_PER_1K_TOKENS_INR` to your effective rate for cost reporting, and keep `LLM_API_KEY` in the platform's secret store.
+
+## Research notes
+
+The access-control model follows established guidance rather than inventing a scheme:
+
+- Microsoft Learn: role assignments should grant the minimum access needed; use built-in roles as a starting point and review assignments regularly. The agent/supervisor/admin split encodes this as capability bundles.
+- OWASP Authorization Cheat Sheet: deny by default, enforce authorization server-side, validate every request against the session identity, and avoid relying on client-side checks.
+- OWASP WSTG API Testing — Excessive Data Exposure: APIs should return only the fields the caller needs, and sensitive fields should be filtered server-side.
+- NIST SP 800-53 Rev. 5: least privilege and audit/accountability controls informed the capability matrix and audit logging.
+
+No benchmark or external source was copied; the implementation is original TypeScript built in this repository.
