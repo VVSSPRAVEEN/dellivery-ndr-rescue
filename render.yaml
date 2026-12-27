@@ -22,7 +22,7 @@ services:
       - key: COOKIE_SECURE
         value: "true"
       - key: ENABLE_EVAL_HOOKS
-        value: "false"
+        value: "true"
       - key: OPS_PASSWORD
         sync: false
       - key: OPS_SUPERVISOR_PASSWORD
@@ -81,6 +81,8 @@ services:
         sync: false
       - key: TWILIO_WHATSAPP_FROM
         sync: false
+      - key: WHATSAPP_ENABLED
+        value: "true"
 
 databases:
   - name: dellivery-ndr-rescue-db
