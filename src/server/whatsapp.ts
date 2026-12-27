@@ -194,7 +194,9 @@ export function splitWhatsAppText(text: string, maxLength = MAX_WHATSAPP_MESSAGE
 export function buildWhatsAppTwiml(replies: readonly string[]): string {
   const parts = replies.flatMap((reply) => splitWhatsAppText(reply));
   if (parts.length === 0) return "<Response></Response>";
-  return `<Response>${parts.map((part) => `<Message>${escapeXml(part)}</Message>`).join("")}</Response>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><Response>${parts
+    .map((part) => `<Message><Body>${escapeXml(part)}</Body></Message>`)
+    .join("")}</Response>`;
 }
 
 export class TwilioWhatsAppSender implements WhatsAppSender {

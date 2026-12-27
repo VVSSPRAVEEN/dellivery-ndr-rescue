@@ -230,7 +230,7 @@ describe("Twilio WhatsApp primitives", () => {
   it("builds escaped TwiML and splits long replies into bounded message parts", () => {
     expect(buildWhatsAppTwiml([])).toBe("<Response></Response>");
     expect(buildWhatsAppTwiml(["Hello <Asha> & 'ji'"])).toBe(
-      "<Response><Message>Hello &lt;Asha&gt; &amp; &apos;ji&apos;</Message></Response>",
+      '<?xml version="1.0" encoding="UTF-8"?><Response><Message><Body>Hello &lt;Asha&gt; &amp; &apos;ji&apos;</Body></Message></Response>',
     );
     const long = Array.from({ length: 400 }, (_, index) => `word${index}`).join(" ");
     const chunks = splitWhatsAppText(long, 100);
