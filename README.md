@@ -1,16 +1,18 @@
 # Dellivery NDR Rescue
 
-A deployable NDR rescue agent with tokenized web chat and optional Twilio WhatsApp messaging, verified TMS write-back pipeline, and role-aware operations console.
+A deployable NDR rescue agent with customer web chat (AWB + phone login and tokenized links), optional Twilio WhatsApp messaging, verified TMS write-back pipeline, and role-aware operations console.
 
 The product turns a failed delivery (NDR) into a confirmed delivery plan: it contacts the customer in their preferred language (English, Hindi, Hinglish, Tamil), collects a reattempt / address update / prepaid conversion / RTO / opt-out, writes the change to the TMS with idempotency, and only counts a rescue after the TMS state is verified.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the diagram, data model, and trade-offs, and [docs/discovery.md](docs/discovery.md) for the discovery note.
+
 ## Features
 
-- **Customer chat** — tokenized chat link, reason-aware greeting in four languages, reminder, multilingual LLM-only semantic interpretation (PII-scrubbed, fail-closed to ops), explicit confirmation before any write, and India holiday/festival/strike/weather reality checks before retry confirmation and TMS writes.
+- **Customer chat** — AWB + registered-phone login at `/chat` (plus a tokenized `/chat/:token` link), dynamic customer/operator names, shared WhatsApp/web thread with channel labels, reason-aware greeting in four languages, reminder, multilingual LLM-only semantic interpretation (PII-scrubbed, fail-closed to ops), explicit confirmation before any write, and India holiday/festival/strike/weather reality checks before retry confirmation and TMS writes.
 - **TMS NDR ingestion** — paginated polling of the open/closed NDR feed with atomic per-AWB deduplication and bounded feed pages, plus admin single-AWB load and eval hooks.
 - **Verified write-back** — pre-checks current TMS state, sends an `Idempotency-Key`, claims each write intent with a 10-minute lease, reconciles uncertain outcomes against shipment state, and never marks rescued on a bare 2xx or 5xx. Due or stalled intents are retried by the scheduler with 30-second exponential backoff capped at 15 minutes.
 - **Prepaid payment safety** — only exact normalized `PREPAID` (after trim/uppercase and whitespace/hyphen-to-underscore) counts as a paid rescue. `PREPAID_PENDING` moves the conversation to `payment_pending`: the TMS payment link is sent once, the prepaid write is never re-POSTed or retried, and the scheduler rechecks shipment state with GET-only calls until exact `PREPAID` confirms or the attempt fails closed. Unknown payment modes and non-COD cases never receive a prepaid offer.
-- **Ops console** — queue filters, conversation detail (messages, timeline, TMS write-back), reply / takeover / flag / release, brand rules, and pilot loading.
+- **Ops console** — queue filters, conversation detail with full AWB and phone visible to authenticated roles for customer login, channel-labelled messages, timeline, TMS write-back, reply / takeover / flag / release, brand rules, and NDR loading.
 - **Metrics** — contacted, rescued/RTO/opted-out/closed, awaiting ops, payment pending, rescue rate, time to first contact, reach within 30 minutes, time to verified outcome, voice follow-ups, cost and cost per rescue.
 - **Role-based access control** — named `agent`, `supervisor`, and `admin` accounts with server-enforced capabilities and server-side response minimisation.
 - **Optional Twilio WhatsApp chat** — signed inbound webhook maps an Indian WhatsApp number to its active conversation, returns replies as TwiML, deduplicates retried `MessageSid`s, ignores media, forwards ops takeover replies and scheduled reminders through the Twilio Messages API when WhatsApp is configured, and records sanitized delivery evidence.
@@ -26,7 +28,7 @@ Requires Node >= 22 and Postgres. The simplest reproducible path:
 docker compose up --build
 ```
 
-Open <http://localhost:3000> (landing page), <http://localhost:3000/ops> (console), or follow a `/chat/<token>` link from a loaded conversation.
+Open <http://localhost:3000> (landing page), <http://localhost:3000/ops> (console), <http://localhost:3000/chat> (customer AWB + phone login), or follow a `/chat/<token>` link from a loaded conversation.
 
 For local development against the Postgres in `docker-compose.yml` (`localhost:55432`):
 
@@ -45,7 +47,7 @@ curl -X POST https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants \
   -H 'Content-Type: application/json' -d '{"name":"Your Team"}'
 ```
 
-Sign in as an admin, open **Load pilot**, and enter a sandbox key + AWB. The generated chat link opens the customer view.
+Sign in as an admin, open **Load NDR**, and enter a sandbox key + AWB. The generated chat link opens the customer view, or the customer can sign in at `/chat` with the AWB (ID) and registered phone (password).
 
 To ingest the whole feed automatically, set `TMS_API_KEY` (or comma-separated `TMS_POLL_API_KEYS`) before starting. The poller sweeps the paginated NDR feed immediately and on `TMS_NDR_POLL_INTERVAL_MS`, deduplicating by AWB. The pilot brief is explicit that the webhook is lossy, so polling is the reliable path. The 2,000-event feed takes 40 pages at 50 records per page, staying below the client-side 24 requests/minute limit. `POST /api/pilot/load` returns `409` if that AWB already has a conversation; evaluation hooks intentionally create fresh conversations for reruns.
 
@@ -57,10 +59,13 @@ Default local-demo accounts (override with the environment variables below befor
 - `supervisor` / `dellivery-supervisor` — Support Supervisor.
 - `admin` / `dellivery-demo` — Ops Admin.
 
+Production overrides these passwords through Render environment keys (`OPS_PASSWORD`, `OPS_SUPERVISOR_PASSWORD`, `OPS_AGENT_PASSWORD`) and keeps real values out of the repository. Customer demo logins are visible in the ops queue/detail as AWB (ID) and phone (password).
+
 | Capability | Agent | Supervisor | Admin |
 | --- | --- | --- | --- |
 | Read conversations and messages | yes | yes | yes |
 | Reply / take over, flag, release | yes | yes | yes |
+| View AWB + full customer phone for customer login | yes | yes | yes |
 | View metrics and pipeline map | yes (no financials) | yes | yes |
 | View cost metrics | no | yes | yes |
 | Inspect write-back idempotency key and payload | no | yes | yes |
@@ -138,12 +143,12 @@ Copy `.env.example` to `.env` or export variables directly.
 
 - Runtime: `PORT` (3000), `LOG_LEVEL`, `APP_SECRET` (>= 16 chars), `DATABASE_URL`.
 - TMS: `TMS_BASE`, `TMS_RATE_LIMIT_PER_MINUTE` (default 24, below TMS 30/min), `TMS_REQUEST_TIMEOUT_MS`, `TMS_WRITE_MAX_ATTEMPTS`.
-- NDR feed polling: `TMS_API_KEY` or comma-separated `TMS_POLL_API_KEYS`, `TMS_NDR_POLL_ENABLED` (defaults to true when a key is present), `TMS_NDR_POLL_STATUS` (`open` default; `closed` also supported), `TMS_NDR_POLL_INTERVAL_MS` (60000), `TMS_NDR_POLL_MAX_PAGES` (100).
+- NDR feed polling: `TMS_API_KEY` or comma-separated `TMS_POLL_API_KEYS`, `TMS_NDR_POLL_ENABLED` (defaults to true when a key is present), `TMS_NDR_POLL_STATUS` (`open` default; `closed` also supported), `TMS_NDR_POLL_INTERVAL_MS` (60000), `TMS_NDR_POLL_MAX_PAGES` (100), `TMS_NDR_POLL_MAX_CONVERSATIONS` (default 8 for the curated demo; 0 = unlimited).
 - Console accounts: `OPS_ADMIN_USERNAME` / `OPS_ADMIN_NAME` / `OPS_PASSWORD`; `OPS_SUPERVISOR_USERNAME` / `OPS_SUPERVISOR_NAME` / `OPS_SUPERVISOR_PASSWORD`; `OPS_AGENT_USERNAME` / `OPS_AGENT_NAME` / `OPS_AGENT_PASSWORD`. Usernames are lower-cased and must be unique.
 - Session: `SESSION_SECRET` (>= 16 chars), `COOKIE_SECURE` (`true` behind HTTPS in production), `OPS_SESSION_HOURS`.
 - Follow-up timing: `REMINDER_DELAY_MS`, `HANDOFF_DELAY_MS`, `SCHEDULER_INTERVAL_MS`, `RUN_SCHEDULER`, `PAYMENT_RECHECK_DELAY_MS` (default 300000, range 1000–86400000; delay before GET-only pending-payment reconciliation).
 - Cost model: `OUTBOUND_MESSAGE_COST_INR`, `LLM_COST_PER_1K_TOKENS_INR`.
-- LLM semantic interpreter (required for automated replies): `LLM_API_KEY` (empty or `LLM_ENABLED=false` disables automation and fails closed), `LLM_BASE_URL` (default `https://opencode.ai/inference/go/openai/v1`, OpenCode Go), `LLM_MODEL` (default `deepseek-v4.1-flash`; `.env.example` uses `beam-contributor`), `LLM_FALLBACK_MODEL` (optional; tried when the primary errors, times out, or returns invalid output; `.env.example` uses `hy4-flash`), `LLM_TIMEOUT_MS` (4000), `LLM_MIN_CONFIDENCE` (0.7; at least 0.8 for `opt_out`), `LLM_USER_AGENT`, `LLM_ENABLED` (defaults to true when a key is present). Any OpenAI-compatible provider works by overriding base URL and model.
+- LLM semantic interpreter (required for automated replies): `LLM_API_KEY` (empty or `LLM_ENABLED=false` disables automation and fails closed), `LLM_BASE_URL` (your compatible chat-completions endpoint; configured in Render/local env, not documented here), `LLM_MODEL` (your configured model), `LLM_FALLBACK_MODEL` (optional; tried when the primary errors, times out, or returns invalid output), `LLM_TIMEOUT_MS` (4000), `LLM_MIN_CONFIDENCE` (0.7; at least 0.8 for `opt_out`), `LLM_USER_AGENT`, `LLM_ENABLED` (defaults to true when a key is present). Provider endpoint and model are environment configuration.
 - Delivery reality checks: `REALITY_CHECK_ENABLED` (true), `REALITY_LIVE_ENABLED` (defaults to true when `EXA_API_KEY` is set), `EXA_API_KEY`, `REALITY_TIMEOUT_MS` (3500), `REALITY_CACHE_TTL_MS` (900000). A static India 2026/2027 holiday calendar is checked first; Exa news search adds strike/weather/cyclone checks and is cached per date+city for 15 minutes. Timeouts, errors, missing keys and unknown results fail open.
 - Twilio recipient redirect: `DEMO_REDIRECT_PHONE` (optional Indian mobile in E.164 form, stored only as a Render environment key and never hardcoded). When set, every outbound Twilio WhatsApp message and voice call is diverted through Twilio to this number, including ops replies, reminders, and voice follow-ups.
 - Voice follow-up (optional, disabled by default): `VOICE_CALLS_ENABLED`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL` (HTTPS public origin; falls back to `RENDER_EXTERNAL_URL` on Render), `VOICE_FOLLOWUP_DELAY_MS` (600000), `VOICE_QUIET_START_HOUR` (21), `VOICE_QUIET_END_HOUR` (9), `VOICE_CALL_COST_INR` (0).
@@ -155,6 +160,8 @@ Copy `.env.example` to `.env` or export variables directly.
 Public/customer:
 
 - `GET /api/health` — database readiness.
+- `POST /api/chat/login` `{awb, phone}` — customer sign-in using AWB as ID and registered phone as password; sets an HttpOnly session cookie.
+- `GET /api/chat/me`, `POST /api/chat/me/messages`, `POST /api/chat/logout` — customer chat using the login cookie.
 - `GET /api/chat/:token`, `POST /api/chat/:token/messages` — customer chat by unguessable capability token.
 - `POST /api/whatsapp/inbound` — Twilio WhatsApp webhook, authenticated by `X-Twilio-Signature`; returns TwiML.
 - `GET|POST /api/voice/twiml?token=...` — Twilio voice callback authenticated by a short-lived HMAC token; returns XML for valid tokens.
@@ -193,11 +200,37 @@ npm run eval:pilot
   The failures are a dataset-date collision, not a conversation/scheduling regression: the agent correctly refuses Sunday and asks for a valid date. Observed Saturday 2026-12-26 result: 253/300 passed, 47 failed, writes=177, replays=0, rescued=136, rescue rate 0.4533, RTO=26, opted out=15, cost total INR 98.40, cost per rescued INR 0.7235. Override the dataset with `PILOT_DATA_PATH`; a 3-row smoke can be run with a small JSONL subset. The payment-enabled mock returns `PREPAID_PENDING` on the prepaid write; for prepaid gold rows the harness verifies `payment_pending`, flips only mock shipment state to exact `PREPAID`, runs a due GET-only recheck, and expects confirmed status/intent plus the pending link and confirmation replies. It also runs payment guard scenarios: an unknown TMS payment mode cannot rescue, an ineligible non-COD precheck makes zero POSTs, pending-to-exact-`PREPAID` confirms via GET-only recheck without a second POST, and a pending recheck that reports `COD` fails closed to `needs_ops` with no second POST or rescue.
 - `npm run smoke:tms` is available for a live sandbox key (`TMS_API_KEY`, optional `SMOKE_AWB`); it performs read-only checks against `/v1/ndr`, `/v1/shipments/{awb}`, and optionally `/v1/pincodes/{pincode}`.
 
+## Feature status
+
+| Requirement | Status | Evidence / notes |
+| --- | --- | --- |
+| M1 Discovery note | Done | `docs/discovery.md` (users, today's process, scope/non-scope, metrics, risks) |
+| M2 TMS integration | Done | `src/server/tms.ts`, `ndr-poller.ts`, `writeback.ts`: pagination, 30/min-safe rate limit, retries/backoff, idempotency keys, leases, GET reconciliation, 409 handling, prepaid one-shot |
+| M3 Conversation agent | Done | `conversation.ts`, `llm.ts`, `understanding.ts`, `templates.ts`: four languages, reason-aware greetings, retry/address/prepaid/RTO/opt-out/abuse/redirect flows, one reminder, polite close, local address extraction, explicit confirmation |
+| M4 Write-back and timeline | Done | Idempotent TMS writes with verification; per-conversation `timeline_events` and `write_intents` |
+| M5 Ops console | Done | React console: filters, conversation view, channel-labelled messages, dynamic operator names, takeover/flag/release, metrics, pipeline map, brand rules, AWB + full phone visible to authenticated roles |
+| M6 Safety | Done | PII scrub before LLM, no raw customer text/address/phone in logs, no refund/discount promises, STOP/opt-out, fail-closed LLM errors, redacted links in ops views |
+| G1 Eval harness + cost per rescue | Done | `scripts/eval-pilot.ts`, `pilot/sample_conversations.jsonl` (300 rows), cost ledger and metrics; `163` tests passing |
+| G2 Brand config | Done | `brand_configs` + `BrandRulesPanel.tsx`: tone, allowed actions, languages per brand |
+| Bonus voice + pincode check | Done/conditional | `voice.ts` single-call follow-up (needs upgraded Twilio account), pincode serviceability check before address writes, Tamil/Hindi templates |
+| Customer auth (demo addition) | Done | `/chat` AWB + registered phone login, HttpOnly session cookie, tokenized `/chat/:token` retained; no OTP provider (documented trade-off) |
+| Channel unification | Done | Shared `receiveMessage` pipeline for web + WhatsApp; `messages.meta.channel` labels; Twilio sandbox `join ...` commands ignored; `MessageSid` dedupe |
+| Live deployment | Done | Render `https://dellivery-ndr-rescue-qdv4.onrender.com`, health `200`, Render Postgres, 8 curated demo conversations |
+
+Known limitations / production notes: Twilio trial accounts require ContentSid for proactive WhatsApp templates (reserved `TWILIO_WHATSAPP_TEMPLATE_SID`, not implemented); voice trial calls need verified caller IDs; eval hooks are intentionally enabled for the evaluation deployment and should be disabled elsewhere; customer auth is AWB+phone without OTP; AWB/phone visibility is restricted to authenticated ops sessions.
+
+## AI usage log
+
+- **Coding assistance:** an AI coding assistant was used for implementation support, test scaffolding, deployment debugging, documentation, and review. All changes were verified with typecheck, build, tests, and live HTTP/database checks. Tool/provider/model names are intentionally omitted from public documentation.
+- **Product LLM:** optional compatible semantic interpreter (`src/server/llm.ts`) configured via environment variables (`LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY`). Exact provider and model values are deployment configuration and are not committed. The model only classifies scrubbed customer messages; it never sees raw PII and never owns writes.
+- **Evaluation LLM (optional):** delivery-reality hints can use Exa live search when `EXA_API_KEY` is configured; static holiday checks work without external calls.
+- **Human controls:** product direction, brand rules, Twilio/TMS credentials, Render environment secrets, and submission decisions remain with the project owner; secrets are stored only in local/Render env and not committed (`.env` is gitignored).
+
 ## TMS safety and data handling
 
 - Customer-message interpretation is LLM-only: the configured OpenAI-compatible semantic interpreter classifies every active customer message; the legacy deterministic NLU is not used. Address fields are extracted locally and deterministically before any model call; raw address text is never sent to the LLM. Before any call, a local privacy scrubber extracts line1/landmark/city/pincode, replaces address values with `[address]` and pincode candidates with `[pincode]`, and redacts URLs (`[link]`), e-mails (`[email]`), UPI IDs (`[payment]`), Indian phone numbers (`[phone]`), card/Aadhaar/7+ digit runs and non-year 4–5 digit numbers (`[number]`), alphanumeric identifiers (`[id]`) and customer-name tokens (`[name]`). It bounds recent customer/agent history to the last 8 turns (treated as untrusted data) and never logs raw customer text. The model receives only scrubbed placeholders, is told not to extract address fields, and its output schema contains no address object; address classifications use the local extractor. Responses must be strict JSON validated with Zod and meet confidence thresholds (at least 0.8 for `opt_out`). Missing configuration, provider errors, timeouts and invalid responses fail closed: the conversation moves to `needs_ops`, emits `assistant_unavailable`, sends a localized unavailable reply only if it was not already in `needs_ops`, and makes no TMS write. Empty or low-confidence results take a safe fallback reply. The conversation controller still owns every flow and write.
 - Retry reality checks run before a retry is confirmed and again immediately before the TMS write. A static India 2026/2027 holiday calendar is checked first; when live checks are enabled with `EXA_API_KEY`, cached Exa news search checks strike, festival and weather/cyclone disruptions (with city aliases and optional LLM/date hints). A disrupted date clears the pending retry day while keeping the slot and moves the conversation back to date collection; clear or unknown results allow the flow to continue. Missing checker/no API key or failed/unknown checks fail open and never block a retry writing when no disruption is confirmed.
-- Customer phone numbers are masked in ops views and logs; customer message text and addresses are not written to server logs. Request logging strips query strings, and unexpected error logs record only the error name.
+- Customer phone numbers are never logged or sent to the LLM; authenticated admin/supervisor/agent ops views show the AWB and full phone (required for customer AWB+phone login), while public customer views do not expose phone numbers. Customer message text and addresses are not written to server logs. Request logging strips query strings, and unexpected error logs record only the error name.
 - TMS requests are rate-limited per key, retried on `429`/`5xx`/network failures, and NDR reads follow `next_page` instead of assuming 50 records is the whole feed. The optional poller creates one conversation per unseen AWB and skips existing AWBs on every run.
 - Writes are guarded by idempotency keys, pre-write state checks, state verification/reconciliation, and retry for `429`/`5xx`/network failures.
 - Prepaid writes are the one exception to write retry: after prechecking stored COD eligibility and TMS COD-only state, the prepaid intent is issued once with no retry and is accepted as rescued only when a response or subsequent GET proves exact normalized `PREPAID`. `PREPAID_PENDING` never rescues; it parks the conversation/intent in `payment_pending` with a GET-only recheck and never re-POSTs. `COD`, blank, unknown, payment-link-only, and unverified responses fail closed to `needs_ops`. The pending-recheck scheduler is configured by `PAYMENT_RECHECK_DELAY_MS`.

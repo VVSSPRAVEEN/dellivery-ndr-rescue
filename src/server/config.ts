@@ -79,14 +79,14 @@ const envSchema = z.object({
   OUTBOUND_MESSAGE_COST_INR: z.coerce.number().min(0).max(100).default(0.12),
   LLM_COST_PER_1K_TOKENS_INR: z.coerce.number().min(0).max(1000).default(0),
   LLM_ENABLED: booleanString.optional(),
-  LLM_BASE_URL: z.string().url().default("https://opencode.ai/inference/go/openai/v1"),
+  LLM_BASE_URL: z.string().url().default("http://localhost:11434/v1"),
   LLM_API_KEY: z.string().optional(),
   LLM_MODEL: z
     .string()
     .trim()
     .max(120)
     .optional()
-    .transform((value) => (value === undefined || value === "" ? "deepseek-v4.1-flash" : value)),
+    .transform((value) => (value === undefined || value === "" ? "default-model" : value)),
   LLM_FALLBACK_MODEL: z
     .string()
     .trim()

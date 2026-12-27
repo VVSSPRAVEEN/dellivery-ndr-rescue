@@ -582,7 +582,7 @@ export class OpenAiCompatibleInterpreter implements SemanticInterpreter {
           "Content-Type": "application/json",
           Accept: "application/json",
           "User-Agent": this.#config.userAgent,
-          "x-opencode-session": input.conversationId,
+          "x-llm-session": input.conversationId,
         },
         body: JSON.stringify(requestBody),
         signal: controller.signal,

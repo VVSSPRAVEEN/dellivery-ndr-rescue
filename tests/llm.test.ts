@@ -282,7 +282,7 @@ describe("LLM privacy firewall (scrubForLlm)", () => {
 });
 
 describe("OpenAiCompatibleInterpreter", () => {
-  it("sends a scrubbed request with OpenCode Go headers and maps reattempt", async () => {
+  it("sends a scrubbed request with semantic interpreter headers and maps reattempt", async () => {
     await withServer(
       () => ({
         body: completion(
@@ -308,7 +308,7 @@ describe("OpenAiCompatibleInterpreter", () => {
         expect(request?.method).toBe("POST");
         expect(request?.url).toBe("/v1/chat/completions");
         expect(request?.headers.authorization).toBe("Bearer test-key");
-        expect(request?.headers["x-opencode-session"]).toBe("conv_llm_test");
+        expect(request?.headers["x-llm-session"]).toBe("conv_llm_test");
         expect(request?.headers["user-agent"]).toBe("dellivery-ndr-rescue/test");
         const body = request?.body ?? {};
         expect(body.model).toBe("test-model");
@@ -589,14 +589,14 @@ describe("semantic interpreter configuration", () => {
   it("is disabled without an API key and enabled when one is supplied", () => {
     expect(buildSemanticInterpreter(loadConfig(baseEnv))).toBeNull();
 
-    const configured = loadConfig({ ...baseEnv, LLM_API_KEY: "  go-key  " });
+    const configured = loadConfig({ ...baseEnv, LLM_API_KEY: "  test-key  " });
     expect(configured.llmEnabled).toBe(true);
-    expect(configured.llmApiKey).toBe("go-key");
-    expect(configured.llmBaseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
-    expect(configured.llmModel).toBe("deepseek-v4.1-flash");
+    expect(configured.llmApiKey).toBe("test-key");
+    expect(configured.llmBaseUrl).toBe("http://localhost:11434/v1");
+    expect(configured.llmModel).toBe("default-model");
     expect(buildSemanticInterpreter(configured)).not.toBeNull();
 
-    const forcedOff = loadConfig({ ...baseEnv, LLM_API_KEY: "go-key", LLM_ENABLED: "false" });
+    const forcedOff = loadConfig({ ...baseEnv, LLM_API_KEY: "test-key", LLM_ENABLED: "false" });
     expect(buildSemanticInterpreter(forcedOff)).toBeNull();
   });
 });
@@ -1405,17 +1405,17 @@ describe("FallbackSemanticInterpreter", () => {
     const withFallback = loadConfig({
       ...baseEnv,
       LLM_API_KEY: "test-key",
-      LLM_MODEL: "beam-contributor",
-      LLM_FALLBACK_MODEL: "hy4-flash",
+      LLM_MODEL: "primary-test-model",
+      LLM_FALLBACK_MODEL: "fallback-test-model",
     });
     const withoutFallback = loadConfig({
       ...baseEnv,
       LLM_API_KEY: "test-key",
-      LLM_MODEL: "hy4-flash",
-      LLM_FALLBACK_MODEL: "hy4-flash",
+      LLM_MODEL: "fallback-test-model",
+      LLM_FALLBACK_MODEL: "fallback-test-model",
     });
 
-    expect(withFallback.llmFallbackModel).toBe("hy4-flash");
+    expect(withFallback.llmFallbackModel).toBe("fallback-test-model");
     expect(buildSemanticInterpreter(withFallback)).toBeInstanceOf(FallbackSemanticInterpreter);
     expect(withoutFallback.llmFallbackModel).toBeNull();
     expect(buildSemanticInterpreter(withoutFallback)).toBeInstanceOf(OpenAiCompatibleInterpreter);
@@ -1423,7 +1423,7 @@ describe("FallbackSemanticInterpreter", () => {
 
   it("treats blank LLM_MODEL as the default model", () => {
     const configWithBlank = loadConfig({ ...baseEnv, LLM_API_KEY: "test-key", LLM_MODEL: "" });
-    expect(configWithBlank.llmModel).toBe("deepseek-v4.1-flash");
+    expect(configWithBlank.llmModel).toBe("default-model");
     expect(configWithBlank.llmFallbackModel).toBeNull();
   });
 });
