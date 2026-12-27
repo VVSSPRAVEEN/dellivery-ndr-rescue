@@ -54,7 +54,7 @@ export function PilotModal({
 
   return (
     <Modal
-      title="Load a pilot shipment"
+      title="Load a shipment from TMS"
       subtitle="Fetch a live NDR from the TMS and open a customer chat for it."
       onClose={onClose}
     >
@@ -66,7 +66,7 @@ export function PilotModal({
               type="text"
               value={awb}
               onChange={(event) => setAwb(event.target.value)}
-              placeholder="e.g. DLV717C100000"
+              placeholder="Enter AWB number"
               autoComplete="off"
               spellCheck={false}
               autoCapitalize="characters"
@@ -143,7 +143,7 @@ export function PilotModal({
           <h3>Chat is ready</h3>
           <p>
             Conversation <code>{result.conversation_id}</code> was created and the customer
-            greeting was sent.
+            greeting is ready in the chat.
           </p>
           <div className="pilot-success__greeting">
             <span className="field__label">First message</span>

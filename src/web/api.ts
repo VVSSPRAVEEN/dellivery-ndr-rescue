@@ -5,6 +5,7 @@ import type {
   ConversationDetail,
   ConversationFilterState,
   ConversationListResponse,
+  CustomerLoginResponse,
   LoginResponse,
   Metrics,
   PilotLoadResult,
@@ -75,10 +76,18 @@ export const api = {
   me: (): Promise<AuthMeResponse> => request("/api/auth/me"),
   logout: (): Promise<{ ok: boolean }> => request("/api/auth/logout", { method: "POST" }),
 
+  customerLogin: (awb: string, phone: string): Promise<CustomerLoginResponse> =>
+    request("/api/chat/login", json("POST", { awb, phone })),
+  customerLogout: (): Promise<{ ok: boolean }> =>
+    request("/api/chat/logout", { method: "POST" }),
+
   chat: (token: string): Promise<ChatView> =>
     request(`/api/chat/${encodeURIComponent(token)}`),
   sendChat: (token: string, text: string): Promise<ChatView> =>
     request(`/api/chat/${encodeURIComponent(token)}/messages`, json("POST", { text })),
+  chatMe: (): Promise<ChatView> => request("/api/chat/me"),
+  sendChatMe: (text: string): Promise<ChatView> =>
+    request("/api/chat/me/messages", json("POST", { text })),
 
   metrics: (): Promise<{ metrics: Metrics; generatedAt: string }> =>
     request("/api/ops/metrics"),

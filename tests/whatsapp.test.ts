@@ -499,7 +499,11 @@ describe("WhatsApp webhook route", () => {
       expect(first.body).toContain("Please pay Rs 499 using the secure link.");
       expect(harness.findActiveConversationByPhone).toHaveBeenCalledWith("+919876543210");
       expect(harness.bindWhatsAppThread).toHaveBeenCalledWith("+919876543210", "conv_wa");
-      expect(harness.receiveMessage).toHaveBeenCalledWith("conv_wa", "Please reschedule for tomorrow");
+      expect(harness.receiveMessage).toHaveBeenCalledWith(
+        "conv_wa",
+        "Please reschedule for tomorrow",
+        "whatsapp",
+      );
       expect(harness.completeWhatsAppInbound).toHaveBeenCalledWith("SM1234567890abcdef");
 
       const duplicate = await app.inject({

@@ -55,6 +55,7 @@ const envSchema = z.object({
   TMS_NDR_POLL_STATUS: z.enum(["open", "closed"]).default("open"),
   TMS_NDR_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).max(3_600_000).default(60_000),
   TMS_NDR_POLL_MAX_PAGES: z.coerce.number().int().min(1).max(1000).default(100),
+  TMS_NDR_POLL_MAX_CONVERSATIONS: z.coerce.number().int().min(0).max(100_000).default(8),
   TMS_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).max(30).default(24),
   TMS_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(6000),
   TMS_WRITE_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(6).default(4),
@@ -139,6 +140,7 @@ export interface AppConfig {
   readonly tmsNdrPollStatus: "open" | "closed";
   readonly tmsNdrPollIntervalMs: number;
   readonly tmsNdrPollMaxPages: number;
+  readonly tmsNdrPollMaxConversations: number;
   readonly opsAccounts: readonly OpsAccountConfig[];
   readonly sessionSecret: string;
   readonly cookieSecure: boolean;
@@ -249,6 +251,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     tmsNdrPollStatus: value.TMS_NDR_POLL_STATUS,
     tmsNdrPollIntervalMs: value.TMS_NDR_POLL_INTERVAL_MS,
     tmsNdrPollMaxPages: value.TMS_NDR_POLL_MAX_PAGES,
+    tmsNdrPollMaxConversations: value.TMS_NDR_POLL_MAX_CONVERSATIONS,
     opsAccounts,
     sessionSecret: value.SESSION_SECRET,
     cookieSecure: value.COOKIE_SECURE,

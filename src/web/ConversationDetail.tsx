@@ -12,6 +12,7 @@ import {
   INTENT_STATE_LABELS,
   isTerminalStatus,
   languageLabel,
+  messageKindLabel,
   senderLabel,
   statusMeta,
 } from "./format";
@@ -144,6 +145,7 @@ export function ConversationDetailPanel({
   loading,
   busyAction,
   capabilities,
+  actorName,
   onTakeover,
   onFlag,
   onRelease,
@@ -153,6 +155,7 @@ export function ConversationDetailPanel({
   readonly loading: boolean;
   readonly busyAction: string | null;
   readonly capabilities: readonly OpsCapability[];
+  readonly actorName: string;
   readonly onTakeover: (text: string) => Promise<boolean>;
   readonly onFlag: (flag: boolean) => Promise<void>;
   readonly onRelease: () => Promise<void>;
@@ -204,6 +207,7 @@ export function ConversationDetailPanel({
   const canRelease = capabilities.includes("conversation:release");
   const canShare = capabilities.includes("conversation:share");
   const canChangeOps = canReply || canFlag || canRelease;
+  const senderName = actorName.trim() || "Support team";
   const chatPath = detail.chatPath;
   const chatUrl = chatPath === undefined ? "" : `${window.location.origin}${chatPath}`;
 
@@ -326,8 +330,12 @@ export function ConversationDetailPanel({
         <div className="detail-info">
           <dl className="kv-grid">
             <div>
-              <dt>Phone</dt>
-              <dd>{detail.customerPhoneMasked}</dd>
+              <dt>AWB (customer login ID)</dt>
+              <dd className="mono">{detail.awb}</dd>
+            </div>
+            <div>
+              <dt>Phone (customer login password)</dt>
+              <dd>{detail.customerPhone ?? detail.customerPhoneMasked}</dd>
             </div>
             <div>
               <dt>NDR reason</dt>
@@ -410,11 +418,11 @@ export function ConversationDetailPanel({
                       ? "You can flag this conversation for a supervisor."
                       : detail.takeover
                         ? canRelease
-                          ? "Reply again or release the chat to return control."
-                          : "Reply again as the support team."
+                          ? `Reply again as ${senderName}, or release the chat to return control.`
+                          : `Reply again as ${senderName}.`
                         : detail.needsOps
-                          ? "Your reply will also take over the conversation."
-                          : "Take over to reply as the support team."}
+                          ? `Your reply as ${senderName} will also take over the conversation.`
+                          : `Take over to reply as ${senderName}.`}
                   </p>
                 </div>
                 {canReply && !detail.takeover ? (
@@ -424,7 +432,7 @@ export function ConversationDetailPanel({
                     disabled={busy}
                     onClick={() => setReplyOpen((value) => !value)}
                   >
-                    <Icon name="chat" size={15} /> {replyOpen ? "Close reply" : "Reply as support"}
+                    <Icon name="chat" size={15} /> {replyOpen ? "Close reply" : `Reply as ${senderName}`}
                   </button>
                 ) : null}
               </div>
@@ -484,7 +492,7 @@ export function ConversationDetailPanel({
                     onChange={(event) => setDraft(event.target.value)}
                   />
                   <div className="ops-compose__foot">
-                    <span>Sent as Support team · pauses the assistant</span>
+                    <span>Sent as {senderName} · pauses the assistant</span>
                     <button
                       type="submit"
                       className="btn btn--primary btn--sm"
@@ -560,11 +568,21 @@ export function ConversationDetailPanel({
                     className={`detail-msg detail-msg--${message.sender}`}
                   >
                     <div className="detail-msg__head">
-                      <strong>{senderLabel(message.sender)}</strong>
+                      <strong>
+                        {message.sender === "customer"
+                          ? detail.customerName ?? "Customer"
+                          : message.sender === "ops"
+                            ? message.senderName?.trim() || "Support team"
+                            : message.sender === "agent"
+                              ? detail.brand
+                              : senderLabel(message.sender)}
+                      </strong>
                       <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
                     </div>
                     <p>{message.body}</p>
-                    <span className="detail-msg__kind">{humanize(message.kind)}</span>
+                    <span className="detail-msg__kind">
+                      {messageKindLabel(message.kind, message.channel)}
+                    </span>
                   </div>
                 );
               })

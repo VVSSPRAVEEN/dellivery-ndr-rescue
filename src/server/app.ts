@@ -68,6 +68,21 @@ const loginSchema = z.object({
   password: z.string().min(1).max(256),
 });
 
+const customerLoginSchema = z.object({
+  awb: z.string().trim().min(3).max(64),
+  phone: z.string().trim().min(10).max(24),
+});
+
+const CUSTOMER_CHAT_COOKIE = "ndr_customer_chat";
+const CUSTOMER_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+function normalizeCustomerLoginPhone(value: string): string | null {
+  const digits = value.replace(/\D/g, "");
+  if (/^\d{10}$/.test(digits)) return digits;
+  if (/^91\d{10}$/.test(digits)) return digits.slice(2);
+  return null;
+}
+
 const paramsIdSchema = z.object({
   id: z.string().trim().min(1).max(120),
 });
@@ -120,6 +135,11 @@ function parseParams<T>(schema: z.ZodType<T>, params: unknown): T {
 }
 
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const WHATSAPP_SANDBOX_JOIN = /^join\s+[a-z0-9][a-z0-9-]{0,63}$/i;
+
+function isWhatsAppSandboxJoin(text: string): boolean {
+  return WHATSAPP_SANDBOX_JOIN.test(text.trim());
+}
 
 function checkLoginThrottle(ip: string, nowMs: number): void {
   const existing = loginAttempts.get(ip);
@@ -459,6 +479,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           .send(buildWhatsAppTwiml([]));
       }
 
+      if (isWhatsAppSandboxJoin(parsed.body)) {
+        await store.completeWhatsAppInbound(parsed.messageSid);
+        return reply
+          .code(200)
+          .type("text/xml; charset=utf-8")
+          .send(buildWhatsAppTwiml([]));
+      }
+
       if (conversation === null) {
         await store.completeWhatsAppInbound(parsed.messageSid);
         return reply
@@ -469,7 +497,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
       try {
         await store.bindWhatsAppThread(parsed.fromE164, conversation.id);
-        const outcome = await conversations.receiveMessage(conversation.id, parsed.body);
+        const outcome = await conversations.receiveMessage(conversation.id, parsed.body, "whatsapp");
         await store.completeWhatsAppInbound(parsed.messageSid);
         return reply
           .code(200)
@@ -586,7 +614,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         throw new ConflictError("Cannot take over a terminal conversation");
       }
       const now = new Date();
-      await store.addMessage(conversation.id, "ops", body.text, "ops_message");
+      await store.addMessage(conversation.id, "ops", body.text, "ops_message", {
+        channel: "ops_console",
+        actor: user.username,
+        actor_name: user.displayName,
+        actor_role: user.role,
+      });
       await store.addCost(
         conversation.id,
         "outbound_message",
@@ -726,6 +759,70 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   );
 
   // ---------- Customer chat ----------
+  async function customerChatFor(
+    request: FastifyRequest,
+  ): Promise<{ readonly view: Readonly<Record<string, unknown>>; readonly conversationId: string }> {
+    const token = request.cookies[CUSTOMER_CHAT_COOKIE];
+    if (typeof token !== "string" || token.length < 16) {
+      throw new UnauthorizedError("Customer login required");
+    }
+    const conversation = await store.getConversationByToken(token);
+    if (conversation === null) throw new UnauthorizedError("Customer login required");
+    const [brand, messages] = await Promise.all([
+      store.getBrandConfig(conversation.brand, conversation.brand),
+      store.listMessages(conversation.id),
+    ]);
+    return {
+      view: chatView({ conversation, brand, messages }),
+      conversationId: conversation.id,
+    };
+  }
+
+  app.post("/api/chat/login", async (request, reply) => {
+    const nowMs = Date.now();
+    checkLoginThrottle(request.ip, nowMs);
+    const body = parseBody(customerLoginSchema, request.body);
+    const phone = normalizeCustomerLoginPhone(body.phone);
+    const conversation =
+      phone === null ? null : await store.findConversationForCustomerLogin(body.awb, phone);
+    if (conversation === null) {
+      registerLoginFailure(request.ip, nowMs);
+      throw new UnauthorizedError("Invalid AWB number or phone number");
+    }
+    loginAttempts.delete(request.ip);
+    reply.setCookie(CUSTOMER_CHAT_COOKIE, conversation.publicToken, {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: config.cookieSecure,
+      maxAge: CUSTOMER_COOKIE_MAX_AGE_SECONDS,
+    });
+    return { ok: true, chat_path: "/chat" };
+  });
+
+  app.get("/api/chat/me", async (request) => {
+    const chat = await customerChatFor(request);
+    return chat.view;
+  });
+
+  app.post("/api/chat/me/messages", async (request) => {
+    const body = parseBody(messageSchema, request.body);
+    const chat = await customerChatFor(request);
+    await conversations.receiveMessage(chat.conversationId, body.text, "web");
+    const updated = await customerChatFor(request);
+    return updated.view;
+  });
+
+  app.post("/api/chat/logout", async (_request, reply) => {
+    reply.clearCookie(CUSTOMER_CHAT_COOKIE, {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: config.cookieSecure,
+    });
+    return { ok: true };
+  });
+
   app.get("/api/chat/:token", async (request) => {
     const params = parseParams(paramsTokenSchema, request.params);
     const chat = await chatViewForToken(params.token);

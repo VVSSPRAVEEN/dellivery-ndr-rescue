@@ -105,6 +105,7 @@ async function main(): Promise<void> {
           apiKeys: config.tmsPollApiKeys,
           intervalMs: config.tmsNdrPollIntervalMs,
           maxPagesPerPoll: config.tmsNdrPollMaxPages,
+          maxConversations: config.tmsNdrPollMaxConversations,
           status: config.tmsNdrPollStatus,
           onRun: (result) => {
             if (result.polled > 0 || result.feedErrors > 0 || result.failed > 0) {

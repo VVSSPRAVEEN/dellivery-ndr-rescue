@@ -150,6 +150,31 @@ export function previewText(text: string | null | undefined, max = 92): string {
   return collapsed.length > max ? `${collapsed.slice(0, max - 1).trimEnd()}…` : collapsed;
 }
 
+export function channelLabel(channel: string | null | undefined): string | null {
+  switch (channel) {
+    case "whatsapp":
+      return "WhatsApp";
+    case "web":
+      return "Web chat";
+    case "ops_console":
+      return "Support console";
+    case null:
+    case undefined:
+    case "":
+      return null;
+    default:
+      return humanize(channel);
+  }
+}
+
+export function messageKindLabel(kind: string, channel?: string | null): string {
+  const channelText = channelLabel(channel);
+  const kindText = humanize(kind);
+  if (channelText === null) return kindText;
+  if (kindText === "—") return channelText;
+  return `${channelText} · ${kindText}`;
+}
+
 export function senderLabel(sender: string): string {
   switch (sender) {
     case "customer":

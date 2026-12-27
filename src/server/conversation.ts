@@ -158,6 +158,8 @@ function storedPaymentState(conversation: ConversationRecord): PaymentState {
   return conversation.paymentState ?? normalizePaymentState(conversation.paymentMode);
 }
 
+export type InboundMessageChannel = "web" | "whatsapp";
+
 export interface ProcessOutcome {
   readonly conversation: ConversationRecord;
   readonly replies: readonly string[];
@@ -615,12 +617,18 @@ export class ConversationService {
   async receiveByToken(token: string, text: string): Promise<ProcessOutcome> {
     const conversation = await this.#store.getConversationByToken(token);
     if (conversation === null) throw new NotFoundError("Conversation not found");
-    return this.receiveMessage(conversation.id, text);
+    return this.receiveMessage(conversation.id, text, "web");
   }
 
-  async receiveMessage(conversationId: string, text: string): Promise<ProcessOutcome> {
+  async receiveMessage(
+    conversationId: string,
+    text: string,
+    channel: InboundMessageChannel = "web",
+  ): Promise<ProcessOutcome> {
     const clean = normalizeMessageText(text);
-    return this.#withLock(conversationId, async () => this.#receiveLocked(conversationId, clean));
+    return this.#withLock(conversationId, async () =>
+      this.#receiveLocked(conversationId, clean, channel),
+    );
   }
 
   async reconcileDueWriteIntents(now = new Date(), limit = 20): Promise<WriteRecoverySummary> {
@@ -1340,7 +1348,11 @@ export class ConversationService {
     );
   }
 
-  async #receiveLocked(conversationId: string, text: string): Promise<ProcessOutcome> {
+  async #receiveLocked(
+    conversationId: string,
+    text: string,
+    channel: InboundMessageChannel,
+  ): Promise<ProcessOutcome> {
     let conversation = await this.#store.getConversation(conversationId);
     if (conversation === null) throw new NotFoundError("Conversation not found");
 
@@ -1349,7 +1361,7 @@ export class ConversationService {
     const todayIso = istTodayIso(now);
     const history = await this.#store.listMessages(conversationId);
 
-    await this.#store.addMessage(conversationId, "customer", text, "chat");
+    await this.#store.addMessage(conversationId, "customer", text, "chat", { channel });
     conversation =
       (await this.#store.updateConversation(conversationId, {
         lastUserAt: now,

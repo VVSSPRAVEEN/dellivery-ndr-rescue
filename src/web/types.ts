@@ -24,16 +24,24 @@ export interface LoginResponse {
   readonly user: OpsUser;
 }
 
+export interface CustomerLoginResponse {
+  readonly ok: boolean;
+  readonly chat_path: string;
+}
+
 export interface ChatMessage {
   readonly id: number;
   readonly sender: "customer" | "agent" | "ops" | "system" | string;
   readonly body: string;
   readonly kind: string;
+  readonly channel?: string | null;
+  readonly senderName?: string | null;
   readonly createdAt: string;
 }
 
 export interface ChatView {
   readonly brand: string;
+  readonly customerName?: string;
   readonly status: string;
   readonly language: Language;
   readonly canReply: boolean;
@@ -51,6 +59,7 @@ export interface ConversationSummary {
   readonly awb: string;
   readonly brand: string;
   readonly customerName: string | null;
+  readonly customerPhone?: string;
   readonly language: Language;
   readonly ndrReason: string;
   readonly paymentMode: string | null;
@@ -116,6 +125,7 @@ export interface ConversationDetail {
   readonly awb: string;
   readonly brand: string;
   readonly customerName: string | null;
+  readonly customerPhone?: string;
   readonly customerPhoneMasked: string;
   readonly language: Language;
   readonly ndrReason: string;

@@ -17,6 +17,7 @@ export interface NdrPollerOptions {
   readonly apiKeys: readonly string[];
   readonly intervalMs: number;
   readonly maxPagesPerPoll: number;
+  readonly maxConversations?: number;
   readonly status?: "open" | "closed";
   readonly onRun?: (result: NdrPollRunResult) => void;
   readonly onError?: (error: Error, context: "feed" | "event") => void;
@@ -43,6 +44,7 @@ export class NdrPoller {
   readonly #apiKeys: readonly string[];
   readonly #intervalMs: number;
   readonly #maxPagesPerPoll: number;
+  readonly #maxConversations: number | null;
   readonly #status: "open" | "closed";
   readonly #onRun: ((result: NdrPollRunResult) => void) | null;
   readonly #onError: ((error: Error, context: "feed" | "event") => void) | null;
@@ -61,6 +63,10 @@ export class NdrPoller {
     this.#apiKeys = [...uniqueKeys];
     this.#intervalMs = Math.max(1000, options.intervalMs);
     this.#maxPagesPerPoll = Math.max(1, options.maxPagesPerPoll);
+    this.#maxConversations =
+      options.maxConversations === undefined || options.maxConversations <= 0
+        ? null
+        : Math.floor(options.maxConversations);
     this.#status = options.status ?? "open";
     this.#onRun = options.onRun ?? null;
     this.#onError = options.onError ?? null;
@@ -101,6 +107,9 @@ export class NdrPoller {
     let feedErrors = 0;
     try {
       const known = new Set<string>(await this.#store.listConversationAwbs());
+      if (this.#maxConversations !== null && known.size >= this.#maxConversations) {
+        skipped = known.size;
+      } else {
       for (const apiKey of this.#apiKeys) {
         try {
           for await (const page of this.#tms.iterNdrPages(apiKey, {
@@ -133,6 +142,7 @@ export class NdrPoller {
           feedErrors += 1;
           this.#reportError(error instanceof Error ? error : new Error("Unknown NDR feed error"), "feed");
         }
+      }
       }
     } finally {
       this.#running = false;

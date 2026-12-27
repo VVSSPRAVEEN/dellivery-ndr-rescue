@@ -529,7 +529,7 @@ describe("console RBAC", () => {
     ).json<Record<string, unknown>>();
     expect(agentDetail).not.toHaveProperty("cost");
     expect(agentDetail).not.toHaveProperty("chatPath");
-    expect(agentDetail).not.toHaveProperty("customerPhone");
+    expect(agentDetail.customerPhone).toBe("9876543210");
     expect(agentDetail.customerPhoneMasked).toBeTruthy();
     const agentIntents = agentDetail.writeIntents as Record<string, unknown>[];
     expect(agentIntents).toHaveLength(1);
@@ -643,6 +643,12 @@ describe("console RBAC", () => {
       "ops",
       "Calling you now to confirm the address.",
       "ops_message",
+      {
+        channel: "ops_console",
+        actor: "agent",
+        actor_name: "Support Agent",
+        actor_role: "agent",
+      },
     );
     expect(spies.addTimeline).toHaveBeenCalledWith("conv_test_1", "ops_takeover", {
       manual_message: true,

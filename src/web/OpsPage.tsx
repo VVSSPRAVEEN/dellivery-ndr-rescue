@@ -322,7 +322,7 @@ function OpsWorkspace({
     setFilters(INITIAL_FILTERS);
     setOffset(0);
     setSelectedId(result.conversation_id);
-    notify("ok", `Pilot conversation ${result.conversation_id} is ready.`, {
+    notify("ok", `Conversation ${result.conversation_id} is ready.`, {
       label: "Open customer chat",
       href: result.chat_path,
     });
@@ -386,7 +386,7 @@ function OpsWorkspace({
               onClick={() => setModal("pilot")}
             >
               <Icon name="truck" size={15} />
-              Load pilot
+              Load NDR
             </button>
           ) : null}
           <span className="ops-topbar__divider ops-topbar__divider--last" aria-hidden="true" />
@@ -452,6 +452,7 @@ function OpsWorkspace({
             loading={loadingDetail}
             busyAction={busyAction}
             capabilities={user.capabilities}
+            actorName={user.displayName}
             onTakeover={runTakeover}
             onFlag={runFlag}
             onRelease={runRelease}

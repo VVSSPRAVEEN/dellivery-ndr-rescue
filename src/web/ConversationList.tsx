@@ -217,7 +217,7 @@ export function ConversationList({
             <p>
               {activeFilters > 0
                 ? "Try clearing a filter or searching for a different AWB."
-                : "Load a pilot shipment to start rescuing failed deliveries."}
+                : "Load a shipment from TMS to start rescuing failed deliveries."}
             </p>
             {activeFilters > 0 ? (
               <button type="button" className="btn btn--ghost btn--sm" onClick={clearFilters}>
@@ -251,6 +251,12 @@ export function ConversationList({
                   </span>
                   <span className="conv-item__meta">
                     <span className="mono">{item.awb}</span>
+                    {item.customerPhone === undefined || item.customerPhone === "" ? null : (
+                      <>
+                        <span className="dot-sep" />
+                        <span className="mono">{item.customerPhone}</span>
+                      </>
+                    )}
                     <span className="dot-sep" />
                     <span>{item.brand}</span>
                     <span className="dot-sep" />

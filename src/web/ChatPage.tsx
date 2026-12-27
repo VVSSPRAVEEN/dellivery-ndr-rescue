@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { ApiError, api } from "./api";
-import { formatTime, senderLabel } from "./format";
+import { channelLabel, formatTime, senderLabel } from "./format";
 import { BrandMark, Icon } from "./icons";
 import type { ChatView } from "./types";
 
@@ -10,6 +10,8 @@ interface DisplayMessage {
   readonly sender: string;
   readonly body: string;
   readonly kind: string;
+  readonly channel?: string | null;
+  readonly senderName?: string | null;
   readonly createdAt: string;
 }
 
@@ -28,14 +30,20 @@ function terminalNote(status: string, brand: string): string {
   }
 }
 
-function displaySender(sender: string, brand: string): string {
-  if (sender === "customer") return "You";
-  if (sender === "ops") return "Support team";
-  if (sender === "agent") return brand;
-  return senderLabel(sender);
+function displaySender(message: DisplayMessage, brand: string): string {
+  if (message.sender === "customer") return "You";
+  if (message.sender === "ops") return message.senderName?.trim() || "Support team";
+  if (message.sender === "agent") return brand;
+  return senderLabel(message.sender);
 }
 
-export function ChatPage({ token }: { readonly token: string }) {
+export function ChatPage({
+  token,
+  onLogout,
+}: {
+  readonly token?: string;
+  readonly onLogout?: () => void;
+}) {
   const [view, setView] = useState<ChatView | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -48,11 +56,16 @@ export function ChatPage({ token }: { readonly token: string }) {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const previousCountRef = useRef(0);
 
+  const fetchChat = useCallback(
+    (): Promise<ChatView> => (token === undefined ? api.chatMe() : api.chat(token)),
+    [token],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const data = await api.chat(token);
+      const data = await fetchChat();
       setView(data);
       previousCountRef.current = data.messages.length;
     } catch (error) {
@@ -64,11 +77,21 @@ export function ChatPage({ token }: { readonly token: string }) {
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [fetchChat]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      fetchChat()
+        .then((data) => setView(data))
+        .catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [fetchChat]);
 
   const messages: readonly DisplayMessage[] =
     view === null
@@ -88,7 +111,7 @@ export function ChatPage({ token }: { readonly token: string }) {
     const count = view.messages.length;
     const last = view.messages[count - 1];
     if (count > previousCountRef.current && last !== undefined && last.sender !== "customer") {
-      setAnnouncement(`New reply from ${displaySender(last.sender, view.brand)}`);
+      setAnnouncement(`New reply from ${displaySender(last, view.brand)}`);
     }
     previousCountRef.current = count;
   }, [view]);
@@ -107,10 +130,18 @@ export function ChatPage({ token }: { readonly token: string }) {
     setDraft("");
     setSendError(null);
     setSending(true);
-    setOptimistic({ id: -1, sender: "customer", body: text, kind: "customer_message", createdAt: new Date().toISOString() });
+    setOptimistic({
+      id: -1,
+      sender: "customer",
+      body: text,
+      kind: "customer_message",
+      channel: "web",
+      senderName: null,
+      createdAt: new Date().toISOString(),
+    });
     if (inputRef.current !== null) inputRef.current.style.height = "auto";
     try {
-      const updated = await api.sendChat(token, text);
+      const updated = token === undefined ? await api.sendChatMe(text) : await api.sendChat(token, text);
       setView(updated);
       setAnnouncement("Message sent");
     } catch (error) {
@@ -233,12 +264,23 @@ export function ChatPage({ token }: { readonly token: string }) {
               <h2>{view.brand}</h2>
               <p>
                 <span className={`presence-dot${view.canReply ? " presence-dot--live" : ""}`} />
+                {view.customerName !== undefined && view.customerName.trim() !== ""
+                  ? `${view.customerName} · `
+                  : ""}
                 {view.canReply ? "Delivery assistant · replies here" : "Conversation closed"}
               </p>
             </div>
             <span className="chat-header__secure">
               <Icon name="shield" size={15} />
               Private chat
+              {onLogout === undefined ? null : (
+                <>
+                  {" · "}
+                  <button type="button" className="text-btn" onClick={onLogout}>
+                    Sign out
+                  </button>
+                </>
+              )}
             </span>
           </header>
 
@@ -265,6 +307,7 @@ export function ChatPage({ token }: { readonly token: string }) {
               }
               const mine = message.sender === "customer";
               const isOps = message.sender === "ops";
+              const channel = channelLabel(message.channel);
               const showMeta = index === lastIndex || messages[index + 1]?.sender !== message.sender;
               return (
                 <div
@@ -278,12 +321,15 @@ export function ChatPage({ token }: { readonly token: string }) {
                   ) : null}
                   <div className="msg-stack">
                     <div className="msg-bubble">
-                      {isOps ? <span className="msg-tag">Support team</span> : null}
+                      {isOps ? (
+                        <span className="msg-tag">{message.senderName?.trim() || "Support team"}</span>
+                      ) : null}
                       <p>{message.body}</p>
                     </div>
                     {showMeta ? (
                       <span className="msg-meta">
-                        {displaySender(message.sender, view.brand)} · {formatTime(message.createdAt)}
+                        {displaySender(message, view.brand)} · {formatTime(message.createdAt)}
+                        {channel === null ? "" : ` · ${channel}`}
                         {message.id === -1 ? " · sending…" : ""}
                       </span>
                     ) : null}

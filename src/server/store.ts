@@ -530,6 +530,23 @@ export class Store {
     return row ? mapConversation(row) : null;
   }
 
+  async findConversationForCustomerLogin(
+    awb: string,
+    nationalPhone: string,
+  ): Promise<ConversationRecord | null> {
+    const result = await this.#pool.query<ConversationDbRow>(
+      `SELECT *
+       FROM conversations
+       WHERE UPPER(BTRIM(awb)) = UPPER(BTRIM($1))
+         AND RIGHT(REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g'), 10) = $2
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [awb, nationalPhone],
+    );
+    const row = result.rows[0];
+    return row ? mapConversation(row) : null;
+  }
+
   async findActiveConversationByPhone(phoneE164: string): Promise<ConversationRecord | null> {
     const digits = phoneE164.replace(/\D/g, "");
     const national = digits.slice(-10);
@@ -791,11 +808,12 @@ export class Store {
     sender: MessageSender,
     body: string,
     kind = "chat",
+    meta: Readonly<Record<string, unknown>> | null = null,
   ): Promise<MessageRecord> {
     const result = await this.#pool.query<MessageDbRow>(
-      `INSERT INTO messages (conversation_id, sender, body, kind)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [conversationId, sender, body, kind],
+      `INSERT INTO messages (conversation_id, sender, body, kind, meta)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [conversationId, sender, body, kind, meta],
     );
     const row = result.rows[0];
     if (!row) throw new Error("Message insert returned no row");

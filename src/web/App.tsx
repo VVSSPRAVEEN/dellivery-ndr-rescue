@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChatPage } from "./ChatPage";
+import { CustomerPortal } from "./CustomerPortal";
 import { BrandMark, Icon } from "./icons";
 import { LandingPage } from "./LandingPage";
 import { OpsPage } from "./OpsPage";
@@ -50,6 +51,10 @@ export function App() {
       token = rawToken;
     }
     return <ChatPage token={token} />;
+  }
+
+  if (pathname === "/chat" || pathname === "/chat/" || pathname === "/login" || pathname === "/login/") {
+    return <CustomerPortal />;
   }
 
   if (pathname === "/ops" || pathname === "/ops/") {

@@ -10,6 +10,16 @@ import type {
 
 const RAW_URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 
+function messageChannel(message: MessageRecord): string | null {
+  const channel = message.meta?.channel;
+  return typeof channel === "string" && channel.trim() !== "" ? channel : null;
+}
+
+function messageSenderName(message: MessageRecord): string | null {
+  const name = message.meta?.actor_name;
+  return typeof name === "string" && name.trim() !== "" ? name : null;
+}
+
 export function redactLinks(text: string): string {
   return text.replace(RAW_URL_PATTERN, (match) => {
     const trimmed = match.replace(/[.,;:!?]+$/, "");
@@ -34,6 +44,7 @@ export function opsSummary(conversation: ConversationPreview): Readonly<Record<s
     awb: conversation.awb,
     brand: conversation.brand,
     customerName: conversation.customerName,
+    customerPhone: conversation.customerPhone,
     language: conversation.language,
     ndrReason: conversation.ndrReason,
     paymentMode: conversation.paymentMode,
@@ -149,6 +160,7 @@ export function opsDetail(
     awb: c.awb,
     brand: c.brand,
     customerName: c.customerName,
+    customerPhone: c.customerPhone,
     customerPhoneMasked: maskPhone(c.customerPhone),
     language: c.language,
     ndrReason: c.ndrReason,
@@ -188,6 +200,8 @@ export function opsDetail(
       sender: message.sender,
       body: redactLinks(message.body),
       kind: message.kind,
+      channel: messageChannel(message),
+      senderName: messageSenderName(message),
       createdAt: message.createdAt,
     })),
     timeline: input.timeline.map((event) => ({
@@ -210,6 +224,7 @@ export function chatView(input: {
 }): Readonly<Record<string, unknown>> {
   return {
     brand: input.brand.displayName,
+    customerName: input.conversation.customerName,
     status: input.conversation.status,
     language: input.conversation.language,
     canReply:
@@ -224,6 +239,8 @@ export function chatView(input: {
         sender: message.sender,
         body: message.body,
         kind: message.kind,
+        channel: messageChannel(message),
+        senderName: messageSenderName(message),
         createdAt: message.createdAt,
       })),
   };

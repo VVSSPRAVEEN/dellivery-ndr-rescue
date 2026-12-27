@@ -106,7 +106,7 @@ export function BrandRulesPanel({
       wide
     >
       {brands.length === 0 ? (
-        <p className="empty-inline">No brands are configured yet. Load a pilot shipment first.</p>
+        <p className="empty-inline">No brands are configured yet. Load a shipment from TMS first.</p>
       ) : (
         <div className="brand-panel">
           {readOnly ? (
