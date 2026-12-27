@@ -272,6 +272,58 @@ describe("Twilio voice caller", () => {
     ).toEqual({ language: "hi", text: renderVoiceReminder("hi") });
   });
 
+  it("redirects every outbound call to the demo number without changing TwiML", async () => {
+    let form = new URLSearchParams();
+    await withTwilioServer(
+      (_req, body, res) => {
+        form = new URLSearchParams(body);
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ sid: "CA_redirect_123" }));
+      },
+      async (baseUrl) => {
+        const caller = new TwilioVoiceCaller({
+          accountSid: "AC123",
+          authToken: "token-123",
+          fromNumber: "+919999999999",
+          redirectTo: "+919876543210",
+          publicBaseUrl: "https://ndr.example.test/",
+          signingSecret: TEST_SECRET,
+          apiBaseUrl: baseUrl,
+          timeoutMs: 2000,
+        });
+        const result = await caller.call({
+          to: "+919812345678",
+          language: "ta",
+          text: renderVoiceReminder("ta"),
+        });
+        expect(result).toEqual({ kind: "initiated", callSid: "CA_redirect_123" });
+      },
+    );
+    expect(form.get("To")).toBe("+919876543210");
+    expect(form.get("From")).toBe("+919999999999");
+    const callback = new URL(form.get("Url") ?? "");
+    expect(`${callback.origin}${callback.pathname}`).toBe(
+      `https://ndr.example.test${VOICE_TWIML_PATH}`,
+    );
+    expect(
+      verifyVoiceTwimlToken(callback.searchParams.get("token") ?? "", TEST_SECRET),
+    ).toEqual({ language: "ta", text: renderVoiceReminder("ta") });
+  });
+
+  it("rejects an invalid demo redirect number", () => {
+    expect(
+      () =>
+        new TwilioVoiceCaller({
+          accountSid: "AC123",
+          authToken: "token-123",
+          fromNumber: "+919999999999",
+          redirectTo: "+14155552671",
+          publicBaseUrl: "https://ndr.example.test",
+          signingSecret: TEST_SECRET,
+        }),
+    ).toThrow("demo redirect");
+  });
+
   it("returns a structured failure for non-2xx responses", async () => {
     await withTwilioServer(
       (_req, _body, res) => {

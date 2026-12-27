@@ -133,7 +133,9 @@ interface PincodeSpan {
 }
 
 const ADDRESS_CONTENT_CUE =
-  /(?:\b(?:address|flat|house|plot|building|apt|apartment|apartments|floor|sector|block|phase|lane|street|road|nagar|colony|enclave|extension|residency|tower|villa|mansion|chowk|market|bazaar|bazar|village|district|city|state|landmark|near|opposite|beside|behind|ghar|deliver\s+to|send\s+to|ship\s+to)\b|(?:पता|फ्लैट|मकान|प्लॉट|गली|सड़क|कॉलोनी|नगर|लैंडमार्क|के\s+पास|के\s+सामने|घर)|(?:முகவரி|வீடு|தெரு|சாலை|நகர்|காலனி|அடையாளம்|அருகில்|அருகே|எதிரில்))/iu;
+  /(?:\b(?:address|flat|house|plot|building|apt|apartment|apartments|floor|sector|block|phase|lane|street|road|nagar|colony|enclave|extension|residency|tower|villa|mansion|chowk|market|bazaar|bazar|village|district|city|state|landmark|near|opposite|beside|behind|ghar)\b|\b(?:live|stay|reside|residing|located)\s+(?:at|in)\b|\b(?:deliver|send|ship|drop)(?:\s+(?:it|the\s+(?:parcel|package|order)|my\s+(?:parcel|package|order)))?\s+(?:to|at)\b|\bcome\s+to\b|\breach\b|\barrive\s+at\b|\b(?:rehta|rehti|rehte|rahta|rahti|rahte)\s+(?:hoon|hu|hun|ho|hai|hain)\b|(?:पता|फ्लैट|मकान|प्लॉट|गली|सड़क|कॉलोनी|नगर|लैंडमार्क|के\s+पास|के\s+सामने|घर)|(?:रहता|रहती|रहते)\s+(?:हूँ|हूं|हू|है|हैं)|(?:முகவரி|வீடு|தெரு|சாலை|நகர்|காலனி|அடையாளம்|அருகில்|அருகே|எதிரில்|வசிக்கிறேன்|வசிக்கிறோம்))/iu;
+
+const PROPER_PLACE_PATTERN = /\p{Lu}[\p{L}\p{M}]+(?:\s+\p{Lu}[\p{L}\p{M}]+)+/u;
 
 const ADDRESS_DETAIL_WORD =
   /(?:\b(?:flat|house|plot|building|apartment|apartments|floor|sector|block|phase|lane|street|road|nagar|colony|enclave|extension|residency|tower|villa|mansion|chowk|market|bazaar|bazar)\b|(?:फ्लैट|मकान|प्लॉट|गली|सड़क|कॉलोनी|नगर)|(?:வீடு|தெரு|சாலை|நகர்|காலனி))/iu;
@@ -151,6 +153,8 @@ const LANDMARK_INLINE_PATTERN =
   /^(.+?)\s+(?:near|opposite|opp\.?|beside|behind|next\s+to|close\s+to|adjacent\s+to|across\s+from)\s+(.+)$/iu;
 
 const ADDRESS_INTRO_PATTERNS: readonly RegExp[] = [
+  /^(?:i\s+(?:live|stay)|i['’]m\s+(?:living|staying)|i\s+am\s+(?:living|staying))\s+(?:at|in)\s+/iu,
+  /^(?:please\s+)?(?:come\s+to|reach|arrive\s+at|drop\s+(?:it\s+)?at)\s+/iu,
   /^(?:the\s+|my\s+)?address\s+(?:is\s+)?(?:wrong|incorrect|not\s+correct|galat(?:\s+hai)?|sahi\s+nahi\s+hai)\b[\s.!।,:-]*/iu,
   /^(?:address|पता)\s*(?:galat|wrong|incorrect|गलत|सही\s+नहीं)\s*(?:hai|है|is)?[\s.!।,:-]*/iu,
   /^(?:house\s*(?:no\.?|number)\s*(?:is\s*)?(?:missing|wrong|galat)|ghar\s*(?:ka\s*)?number\s*(?:missing|wrong|galat))\s*(?:tha|hai|is)?[\s.!।,:-]*/iu,
@@ -441,7 +445,8 @@ export function extractAddressDetails(
     landmark !== null ||
     city !== null ||
     pincode !== null ||
-    hasAddressDetailSignal(stripped);
+    hasAddressDetailSignal(stripped) ||
+    (cue && PROPER_PLACE_PATTERN.test(stripped));
   if (!hasDetails) {
     return pincode === null ? EMPTY_ADDRESS : { ...EMPTY_ADDRESS, pincode };
   }

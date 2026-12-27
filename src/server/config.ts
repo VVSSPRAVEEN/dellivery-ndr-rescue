@@ -28,6 +28,17 @@ const optionalHttpsOrigin = z.preprocess(
     .optional(),
 );
 
+const optionalIndianMobile = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z
+    .string()
+    .trim()
+    .regex(/^\+91[6-9]\d{9}$/, {
+      message: "must be an Indian mobile number in +91XXXXXXXXXX format",
+    })
+    .optional(),
+);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
@@ -96,6 +107,7 @@ const envSchema = z.object({
   TWILIO_FROM_NUMBER: z.string().trim().optional(),
   TWILIO_WHATSAPP_FROM: z.string().trim().optional(),
   TWILIO_WHATSAPP_TEMPLATE_SID: z.string().trim().optional(),
+  DEMO_REDIRECT_PHONE: optionalIndianMobile,
   PUBLIC_BASE_URL: optionalHttpsOrigin,
   RENDER_EXTERNAL_URL: optionalHttpsOrigin,
   PAYMENT_RECHECK_DELAY_MS: z.coerce.number().int().min(1000).max(86_400_000).default(300_000),
@@ -159,6 +171,7 @@ export interface AppConfig {
   readonly twilioFromNumber: string;
   readonly twilioWhatsAppFrom: string;
   readonly twilioWhatsAppTemplateSid: string | null;
+  readonly demoRedirectPhone: string | null;
   readonly publicBaseUrl: string;
   readonly voiceFollowupDelayMs: number;
   readonly voiceQuietStartHour: number;
@@ -275,6 +288,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       (value.TWILIO_WHATSAPP_TEMPLATE_SID ?? "").trim() === ""
         ? null
         : (value.TWILIO_WHATSAPP_TEMPLATE_SID ?? "").trim(),
+    demoRedirectPhone: value.DEMO_REDIRECT_PHONE ?? null,
     publicBaseUrl,
     voiceFollowupDelayMs: value.VOICE_FOLLOWUP_DELAY_MS,
     voiceQuietStartHour: value.VOICE_QUIET_START_HOUR,

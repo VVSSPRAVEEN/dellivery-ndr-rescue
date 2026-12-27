@@ -27,6 +27,7 @@ export interface TwilioVoiceCallerConfig {
   readonly accountSid: string;
   readonly authToken: string;
   readonly fromNumber: string;
+  readonly redirectTo?: string | null;
   readonly publicBaseUrl: string;
   readonly signingSecret: string;
   readonly apiBaseUrl?: string;
@@ -174,10 +175,16 @@ export class TwilioVoiceCaller implements VoiceCaller {
   readonly #config: Required<TwilioVoiceCallerConfig>;
 
   constructor(config: TwilioVoiceCallerConfig) {
+    const redirectTo = config.redirectTo ?? null;
+    const normalizedRedirect = redirectTo === null ? null : normalizeIndianPhone(redirectTo);
+    if (redirectTo !== null && normalizedRedirect === null) {
+      throw new Error("A valid Indian mobile number is required for the demo redirect");
+    }
     this.#config = {
       accountSid: config.accountSid,
       authToken: config.authToken,
       fromNumber: config.fromNumber,
+      redirectTo: normalizedRedirect,
       publicBaseUrl: config.publicBaseUrl.replace(/\/+$/, ""),
       signingSecret: config.signingSecret,
       apiBaseUrl: (config.apiBaseUrl ?? DEFAULT_TWILIO_BASE_URL).replace(/\/+$/, ""),
@@ -191,7 +198,7 @@ export class TwilioVoiceCaller implements VoiceCaller {
     // Twilio trial accounts reject inline Twiml. A pre-signed callback URL keeps
     // the spoken text off Twilio request parameters and still works on trial.
     const body = new URLSearchParams({
-      To: input.to,
+      To: this.#config.redirectTo ?? input.to,
       From: this.#config.fromNumber,
       Url: buildVoiceTwimlCallbackUrl(this.#config.publicBaseUrl, token),
     }).toString();
@@ -255,7 +262,9 @@ export function buildVoiceCaller(
     | "twilioFromNumber"
     | "publicBaseUrl"
     | "appSecret"
-  >,
+  > & {
+    readonly demoRedirectPhone?: string | null;
+  },
 ): VoiceCaller | null {
   if (!config.voiceCallsEnabled) return null;
   const accountSid = config.twilioAccountSid.trim();
@@ -276,6 +285,7 @@ export function buildVoiceCaller(
     accountSid,
     authToken,
     fromNumber,
+    redirectTo: config.demoRedirectPhone ?? null,
     publicBaseUrl,
     signingSecret,
   });

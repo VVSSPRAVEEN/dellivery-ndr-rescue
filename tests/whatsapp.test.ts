@@ -303,6 +303,58 @@ describe("Twilio WhatsApp REST sender", () => {
     );
   });
 
+  it("overrides every outbound recipient with the demo redirect number", async () => {
+    const forms: URLSearchParams[] = [];
+    await withHttpServer(
+      (_req, body, res) => {
+        forms.push(new URLSearchParams(body));
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ sid: `SM_redirect_${forms.length}` }));
+      },
+      async (baseUrl) => {
+        const sender = new TwilioWhatsAppSender({
+          accountSid: "AC123",
+          authToken: "secret-token",
+          from: "whatsapp:+14155238886",
+          redirectTo: "+919876543210",
+          apiBaseUrl: baseUrl,
+          timeoutMs: 2000,
+        });
+        const first = await sender.send({
+          toE164: "+919812345678",
+          body: "First redirected reply",
+        });
+        const second = await sender.send({
+          toE164: "+14155552671",
+          body: "Invalid original still redirected",
+        });
+        expect(first).toEqual({ kind: "sent", messageSid: "SM_redirect_1", parts: 1 });
+        expect(second).toEqual({ kind: "sent", messageSid: "SM_redirect_2", parts: 1 });
+      },
+    );
+    expect(forms).toHaveLength(2);
+    expect(forms.map((form) => form.get("To"))).toEqual([
+      "whatsapp:+919876543210",
+      "whatsapp:+919876543210",
+    ]);
+    expect(forms.map((form) => form.get("Body"))).toEqual([
+      "First redirected reply",
+      "Invalid original still redirected",
+    ]);
+  });
+
+  it("rejects an invalid demo redirect number", () => {
+    expect(
+      () =>
+        new TwilioWhatsAppSender({
+          accountSid: "AC123",
+          authToken: "secret-token",
+          from: "whatsapp:+14155238886",
+          redirectTo: "+14155552671",
+        }),
+    ).toThrow("demo redirect");
+  });
+
   it("rejects invalid recipients locally before making a request", async () => {
     let requests = 0;
     await withHttpServer(

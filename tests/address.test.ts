@@ -116,4 +116,13 @@ describe("local address extraction", () => {
       city: "Bengaluru",
     });
   });
+
+  it("extracts address-only replies with live, stay, and deliver-it-to phrasing", () => {
+    for (const text of ["I live at 42 Green Park", "I stay at 42 Green Park", "Deliver it to 42 Green Park"]) {
+      expect(extractAddressDetails(text), text).toEqual({
+        ...EMPTY_ADDRESS,
+        line1: "42 Green Park",
+      });
+    }
+  });
 });

@@ -236,6 +236,49 @@ describe("LLM privacy firewall (scrubForLlm)", () => {
     expect(result.reasons).toEqual([]);
     expect(result.text).toBe("Deliver on 2026-12-26, parso shaam mein aa jaiye");
   });
+
+  it("redacts self-introduced, Devanagari, and third-party receiver names", () => {
+    const self = scrubForLlm("I am Rahul Sharma and please reschedule", "Asha Rao");
+    expect(self.text).toBe("I am [name] and please reschedule");
+    expect(self.redactions).toContain("name");
+    expect(self.text).not.toContain("Rahul");
+
+    const devanagari = scrubForLlm("मेरा नाम राहुल शर्मा है", "Asha Rao");
+    expect(devanagari.text).toBe("मेरा नाम [name] है");
+    expect(devanagari.text).not.toContain("राहुल");
+    expect(devanagari.text).not.toContain("शर्मा");
+    expect(devanagari.redactions).toContain("name");
+
+    const hinglish = scrubForLlm("mera naam rahul sharma hai, kal delivery kar dijiye", "Asha Rao");
+    expect(hinglish.text).toBe("mera naam [name] hai, kal delivery kar dijiye");
+    expect(hinglish.text).not.toContain("rahul");
+
+    const receiver = scrubForLlm("Rahul will receive it instead", "Asha Rao");
+    expect(receiver.text).toBe("[name] will receive it instead");
+    expect(receiver.redactions).toContain("name");
+
+    const contact = scrubForLlm("The receiver is Rahul Sharma", "Asha Rao");
+    expect(contact.text).toBe("The receiver is [name]");
+    expect(contact.text).not.toContain("Rahul");
+  });
+
+  it("redacts address-only replies without a pincode or city", () => {
+    for (const [input, expected] of [
+      ["I live at 42 Green Park", "I live at [address]"],
+      ["I stay at 42 Green Park", "I stay at [address]"],
+      ["Deliver it to 42 Green Park", "Deliver it to [address]"],
+      ["I live at Green Park", "I live at [address]"],
+    ] as const) {
+      const result = scrubForLlm(input);
+      expect(result.text, input).toBe(expected);
+      expect(result.redactions).toContain("address");
+      expect(result.text).not.toContain("Green Park");
+    }
+
+    expect(scrubForLlm("I am receiving the delivery").text).toBe("I am receiving the delivery");
+    expect(scrubForLlm("This is a delivery issue").text).toBe("This is a delivery issue");
+    expect(scrubForLlm("I am not interested").text).toBe("I am not interested");
+  });
 });
 
 describe("OpenAiCompatibleInterpreter", () => {

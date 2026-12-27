@@ -96,3 +96,33 @@ describe("public voice callback configuration", () => {
     ).toThrow();
   });
 });
+
+describe("demo redirect phone configuration", () => {
+  it("defaults to no redirect and accepts a blank value", () => {
+    expect(loadConfig(configEnv).demoRedirectPhone).toBeNull();
+    expect(
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: "   " }).demoRedirectPhone,
+    ).toBeNull();
+  });
+
+  it("accepts an Indian mobile number and trims surrounding whitespace", () => {
+    expect(
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: " +919876543210 " }).demoRedirectPhone,
+    ).toBe("+919876543210");
+  });
+
+  it("rejects non-Indian or malformed redirect numbers", () => {
+    expect(() =>
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: "+14155552671" }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: "9876543210" }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: "+915876543210" }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...configEnv, DEMO_REDIRECT_PHONE: "+91987654321" }),
+    ).toThrow();
+  });
+});

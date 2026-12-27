@@ -110,8 +110,63 @@ const SPACED_PINCODE_PATTERN = /(?<!\d)[1-9]\d{2}[ -]\d{3}(?!\d)/g;
 const SIX_DIGIT_PATTERN = /(?<!\d)[1-9]\d{5}(?!\d)/g;
 const FIVE_DIGIT_PATTERN = /(?<!\d)\d{5}(?!\d)/g;
 const FOUR_DIGIT_PATTERN = /(?<!\d)\d{4}(?!\d)/g;
-const NAME_INTRO_PATTERN =
-  /((?:my\s+name\s+is|mera\s+naam(?:\s+hai)?|मेरा\s+नाम(?:\s+है)?|என்\s+பெயர்)\s+)([\p{L}][\p{L}.'-]*(?:\s+[\p{L}][\p{L}.'-]*)?)/giu;
+const NAME_TOKEN_SOURCE = String.raw`\p{L}(?:[\p{L}\p{M}'’.-]*[\p{L}\p{M}])?`;
+const PROPER_NAME_TOKEN_SOURCE = String.raw`\p{Lu}(?:[\p{L}\p{M}'’.-]*[\p{L}\p{M}])?`;
+function namePhraseSource(tokenSource: string, maxAdditionalTokens: number): string {
+  return `${tokenSource}(?:\\s+${tokenSource}){0,${maxAdditionalTokens}}`;
+}
+const NAME_INTRO_PATTERN = new RegExp(
+  String.raw`((?:my\s+name\s+is|mera\s+naam(?:\s+hai)?|मेरा\s+नाम(?:\s+है)?|என்\s+பெயர்)\s+)(${namePhraseSource(NAME_TOKEN_SOURCE, 3)})`,
+  "giu",
+);
+const SELF_NAME_INTRO_PATTERN = new RegExp(
+  String.raw`(\b(?:[Ii]\s+am|[Ii]['’]m|[Tt]his\s+is|[Mm]yself)\s+)(${namePhraseSource(PROPER_NAME_TOKEN_SOURCE, 2)})`,
+  "gu",
+);
+const DELIVER_TO_NAME_PATTERN = new RegExp(
+  String.raw`(\b(?:[Dd]eliver|[Ss]end|[Ss]hip|[Dd]rop|[Gg]ive|[Hh]and)(?:\s+(?:it|the\s+(?:parcel|package|order)|my\s+(?:parcel|package|order)))?\s+to\s+)(${namePhraseSource(PROPER_NAME_TOKEN_SOURCE, 2)})`,
+  "gu",
+);
+const RECEIVER_CONTEXT_NAME_PATTERN = new RegExp(
+  String.raw`(\b(?:[Rr]eceiver|[Rr]ecipient|[Cc]ontact\s+[Pp]erson)\s*(?:is|:|-)?\s*)(${namePhraseSource(PROPER_NAME_TOKEN_SOURCE, 2)})`,
+  "gu",
+);
+const NAME_BEFORE_RECEIVER_PATTERN = new RegExp(
+  String.raw`(${namePhraseSource(PROPER_NAME_TOKEN_SOURCE, 2)})(?=\s+(?:[Ww]ill|[Ww]ould|[Cc]an|[Ss]hould|[Ss]hall|[Ii]s\s+going\s+to)\s+(?:[Rr]eceive|[Cc]ollect|[Aa]ccept|[Tt]ake|[Gg]et)\b)`,
+  "gu",
+);
+const NAME_BEFORE_RECEIVER_CONTEXT_PATTERN = new RegExp(
+  String.raw`(${namePhraseSource(PROPER_NAME_TOKEN_SOURCE, 2)})(?=\s+[Ii]s\s+(?:[Tt]he\s+)?(?:[Rr]eceiver|[Rr]ecipient)\b)`,
+  "gu",
+);
+const NAME_STOP_WORDS = new Set([
+  "and", "or", "but", "please", "is", "are", "was", "were", "will", "would", "can", "could",
+  "should", "shall", "to", "at", "in", "on", "for", "from", "with", "without", "my", "your", "his",
+  "her", "their", "our", "i", "we", "you", "he", "she", "it", "this", "that", "the", "a", "an",
+  "not", "no", "yes", "ok", "okay", "hai", "hu", "hoon", "hun", "hain", "ho", "है", "हैं", "हूँ",
+  "हूं", "हू", "और", "कृपया", "आम्", "ஆம்",
+]);
+const NAME_PROTECTED_WORDS = new Set([
+  "delivery", "address", "parcel", "package", "order", "product", "item", "courier", "agent",
+  "executive", "customer", "support", "rto", "ndr", "awb", "cod", "upi", "refund", "payment",
+  "prepaid", "whatsapp", "message", "issue", "problem", "status", "tomorrow", "today", "yesterday",
+  "morning", "evening", "afternoon", "reschedule", "rescheduling", "cancel", "cancellation", "change",
+  "update", "deliver", "send", "ship", "return", "receiver", "recipient", "phone", "number",
+  "pincode", "pin", "city", "house", "flat", "road", "street", "nagar", "colony", "call",
+]);
+
+function takeLeadingNameTokens(phrase: string): { readonly kept: readonly string[]; readonly tail: string } {
+  const tokens = phrase.split(/\s+/).filter((token) => token !== "");
+  const kept: string[] = [];
+  let index = 0;
+  for (; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? "";
+    const key = token.toLocaleLowerCase("en-US");
+    if (NAME_PROTECTED_WORDS.has(key) || (index > 0 && NAME_STOP_WORDS.has(key))) break;
+    kept.push(token);
+  }
+  return { kept, tail: tokens.slice(index).join(" ") };
+}
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -188,10 +243,34 @@ export function scrubForLlm(
     note("number");
   }
 
-  const namesIntro = text.replace(NAME_INTRO_PATTERN, (_whole, prefix: string) => `${prefix}[name]`);
-  if (namesIntro !== text) {
-    text = namesIntro;
-    note("name");
+  const scrubNameIntro = (pattern: RegExp): void => {
+    pattern.lastIndex = 0;
+    const next = text.replace(pattern, (whole: string, prefix: string, phrase: string) => {
+      const { kept, tail } = takeLeadingNameTokens(phrase);
+      if (kept.length === 0) return whole;
+      return `${prefix}[name]${tail === "" ? "" : ` ${tail}`}`;
+    });
+    if (next !== text) {
+      text = next;
+      note("name");
+    }
+  };
+  scrubNameIntro(NAME_INTRO_PATTERN);
+  scrubNameIntro(SELF_NAME_INTRO_PATTERN);
+  scrubNameIntro(DELIVER_TO_NAME_PATTERN);
+  scrubNameIntro(RECEIVER_CONTEXT_NAME_PATTERN);
+
+  for (const pattern of [NAME_BEFORE_RECEIVER_PATTERN, NAME_BEFORE_RECEIVER_CONTEXT_PATTERN]) {
+    pattern.lastIndex = 0;
+    const next = text.replace(pattern, (whole: string, phrase: string) => {
+      const { kept, tail } = takeLeadingNameTokens(phrase);
+      if (kept.length === 0) return whole;
+      return `[name]${tail === "" ? "" : ` ${tail}`}`;
+    });
+    if (next !== text) {
+      text = next;
+      note("name");
+    }
   }
 
   if (customerName !== null && customerName.trim() !== "") {
@@ -202,7 +281,7 @@ export function scrubForLlm(
     let maskedName = false;
     for (const token of tokens) {
       const pattern = new RegExp(
-        `(?<![\\p{L}\\p{N}])${escapeRegex(token)}(?![\\p{L}\\p{N}])`,
+        `(?<![\\p{L}\\p{M}\\p{N}])${escapeRegex(token)}(?![\\p{L}\\p{M}\\p{N}])`,
         "giu",
       );
       const next = text.replace(pattern, "[name]");

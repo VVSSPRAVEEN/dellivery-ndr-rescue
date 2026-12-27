@@ -36,6 +36,7 @@ export interface TwilioWhatsAppSenderConfig {
   readonly accountSid: string;
   readonly authToken: string;
   readonly from: string;
+  readonly redirectTo?: string | null;
   readonly apiBaseUrl?: string;
   readonly timeoutMs?: number;
 }
@@ -202,10 +203,16 @@ export class TwilioWhatsAppSender implements WhatsAppSender {
   constructor(config: TwilioWhatsAppSenderConfig) {
     const from = normalizeWhatsAppSender(config.from);
     if (from === null) throw new Error("A valid Twilio WhatsApp sender is required");
+    const redirectTo = config.redirectTo ?? null;
+    const normalizedRedirect = redirectTo === null ? null : normalizeWhatsAppPhone(redirectTo);
+    if (redirectTo !== null && normalizedRedirect === null) {
+      throw new Error("A valid Indian mobile number is required for the demo redirect");
+    }
     this.#config = {
       accountSid: config.accountSid.trim(),
       authToken: config.authToken.trim(),
       from,
+      redirectTo: normalizedRedirect,
       apiBaseUrl: (config.apiBaseUrl ?? DEFAULT_TWILIO_BASE_URL).replace(/\/+$/, ""),
       timeoutMs: config.timeoutMs ?? DEFAULT_TWILIO_TIMEOUT_MS,
     };
@@ -269,7 +276,7 @@ export class TwilioWhatsAppSender implements WhatsAppSender {
   }
 
   async send(input: WhatsAppSendInput): Promise<WhatsAppSendResult> {
-    const toE164 = normalizeWhatsAppPhone(input.toE164);
+    const toE164 = this.#config.redirectTo ?? normalizeWhatsAppPhone(input.toE164);
     if (toE164 === null) {
       return { kind: "failed", code: "INVALID_WHATSAPP_RECIPIENT", httpStatus: null };
     }
@@ -294,12 +301,19 @@ export function buildWhatsAppSender(
     | "twilioAccountSid"
     | "twilioAuthToken"
     | "twilioWhatsAppFrom"
-  >,
+  > & {
+    readonly demoRedirectPhone?: string | null;
+  },
 ): WhatsAppSender | null {
   if (!config.whatsappEnabled) return null;
   const accountSid = config.twilioAccountSid.trim();
   const authToken = config.twilioAuthToken.trim();
   const from = normalizeWhatsAppSender(config.twilioWhatsAppFrom);
   if (accountSid === "" || authToken === "" || from === null) return null;
-  return new TwilioWhatsAppSender({ accountSid, authToken, from });
+  return new TwilioWhatsAppSender({
+    accountSid,
+    authToken,
+    from,
+    redirectTo: config.demoRedirectPhone ?? null,
+  });
 }
