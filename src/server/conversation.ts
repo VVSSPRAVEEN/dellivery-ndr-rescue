@@ -99,6 +99,7 @@ import { Writeback } from "./writeback.js";
 import type { WriteResult } from "./writeback.js";
 import type { VoiceCaller, VoiceCallResult } from "./voice.js";
 import { isVoiceQuietHour, normalizeIndianPhone } from "./voice.js";
+import type { WhatsAppSender } from "./whatsapp.js";
 
 export interface CreatedConversation {
   readonly conversation: ConversationRecord;
@@ -422,6 +423,7 @@ export class ConversationService {
   readonly #semantic: SemanticInterpreter | null;
   readonly #voice: VoiceCaller | null;
   readonly #reality: RealityChecker | null;
+  readonly #whatsapp: WhatsAppSender | null;
 
   constructor(
     store: Store,
@@ -431,6 +433,7 @@ export class ConversationService {
     semantic: SemanticInterpreter | null = null,
     voice: VoiceCaller | null = null,
     reality: RealityChecker | null = null,
+    whatsapp: WhatsAppSender | null = null,
   ) {
     this.#store = store;
     this.#tms = tms;
@@ -439,6 +442,7 @@ export class ConversationService {
     this.#semantic = semantic;
     this.#voice = voice;
     this.#reality = reality;
+    this.#whatsapp = whatsapp;
   }
 
   async createFromTms(input: {
@@ -978,8 +982,40 @@ export class ConversationService {
         handoffDueAt: new Date(now.getTime() + this.#config.handoffDelayMs),
         lastMessageAt: now,
       });
+      await this.#deliverReminder(conversationId, conversation.customerPhone, text);
       return true;
     });
+  }
+
+  async #deliverReminder(conversationId: string, toE164: string, body: string): Promise<void> {
+    if (this.#whatsapp === null) {
+      if (this.#config.whatsappEnabled) {
+        await this.#store.addTimeline(conversationId, "reminder_failed", {
+          code: "WHATSAPP_SENDER_NOT_CONFIGURED",
+          http_status: null,
+        });
+      }
+      return;
+    }
+    try {
+      const result = await this.#whatsapp.send({ toE164, body });
+      if (result.kind === "sent") {
+        await this.#store.addTimeline(conversationId, "reminder_delivered", {
+          message_sid: result.messageSid,
+          parts: result.parts,
+        });
+      } else {
+        await this.#store.addTimeline(conversationId, "reminder_failed", {
+          code: result.code,
+          http_status: result.httpStatus,
+        });
+      }
+    } catch {
+      await this.#store.addTimeline(conversationId, "reminder_failed", {
+        code: "WHATSAPP_SENDER_ERROR",
+        http_status: null,
+      });
+    }
   }
 
   async escalateHandoffIfDue(conversationId: string, now = new Date()): Promise<boolean> {

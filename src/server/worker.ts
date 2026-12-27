@@ -9,6 +9,7 @@ import { Scheduler } from "./scheduler.js";
 import { Store } from "./store.js";
 import { TmsClient } from "./tms.js";
 import { buildVoiceCaller } from "./voice.js";
+import { buildWhatsAppSender } from "./whatsapp.js";
 import { Writeback } from "./writeback.js";
 
 async function main(): Promise<void> {
@@ -29,7 +30,17 @@ async function main(): Promise<void> {
   const semantic = buildSemanticInterpreter(config);
   const voice = buildVoiceCaller(config);
   const reality = buildRealityChecker(config);
-  const conversations = new ConversationService(store, tms, writeback, config, semantic, voice, reality);
+  const whatsapp = buildWhatsAppSender(config);
+  const conversations = new ConversationService(
+    store,
+    tms,
+    writeback,
+    config,
+    semantic,
+    voice,
+    reality,
+    whatsapp,
+  );
   const scheduler = new Scheduler(store, conversations, config.schedulerIntervalMs);
   const poller =
     config.tmsNdrPollEnabled && config.tmsPollApiKeys.length > 0
