@@ -6,6 +6,40 @@ The product turns a failed delivery (NDR) into a confirmed delivery plan: it con
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the diagram, data model, and trade-offs, and [docs/discovery.md](docs/discovery.md) for the discovery note.
 
+## Live deployment
+
+- **Live app:** <https://dellivery-ndr-rescue-qdv4.onrender.com>
+- **Ops console:** <https://dellivery-ndr-rescue-qdv4.onrender.com/ops>
+- **Customer sign in:** <https://dellivery-ndr-rescue-qdv4.onrender.com/chat>
+- **Direct customer chat link format:** `https://dellivery-ndr-rescue-qdv4.onrender.com/chat/<token>`
+
+### Production demo ops logins
+
+| Role | Username | Password | Display name |
+| --- | --- | --- | --- |
+| Admin | `admin` | `Admin@123` | Ops Admin |
+| Supervisor | `supervisor` | `Super@123` | Support Supervisor |
+| Agent | `agent` | `Agent@123` | Support Agent |
+
+> These are demo evaluation accounts. Rotate the Render environment passwords after evaluation.
+
+### Customer demo logins (`/chat`)
+
+Use the **AWB number as ID** and the **registered phone number as password**:
+
+| AWB (ID) | Phone (password) | Customer | Brand | State |
+| --- | --- | --- | --- | --- |
+| `DLV5D94100005` | `9238802291` | Lakshmi Pillai | Bewakoof | `needs_ops` — automation paused |
+| `DLV5D94100002` | `9358647758` | Karthik Pillai | boAt | `needs_ops` + takeover |
+| `DLV5D94100008` | `9604141179` | Ganesh Reddy | Bombay Shaving Co | `open` — automation active |
+| `DLV5D94100006` | `9281426063` | Suresh Nair | Lenskart Lite | `payment_pending` |
+| `DLV5D94100004` | `9412983058` | Kavya Krishnan | Mamaearth | `rescued` |
+| `DLV5D94100001` | `9215336851` | Sneha Yadav | Plum | `rto` |
+| `DLV5D94100017` | `9666897381` | Sneha Rao | Snitch | `opted_out` |
+| `DLV5D94100003` | `9260626269` | Kavya Rao | Sugar Cosmetics | `closed` |
+
+All customer rows above are synthetic sandbox demo records. Logged-in ops users can also see each conversation's AWB and phone in the queue and detail view.
+
 ## Features
 
 - **Customer chat** — AWB + registered-phone login at `/chat` (plus a tokenized `/chat/:token` link), dynamic customer/operator names, shared WhatsApp/web thread with channel labels, reason-aware greeting in four languages, reminder, multilingual LLM-only semantic interpretation (PII-scrubbed, fail-closed to ops), explicit confirmation before any write, and India holiday/festival/strike/weather reality checks before retry confirmation and TMS writes.
@@ -59,7 +93,7 @@ Default local-demo accounts (override with the environment variables below befor
 - `supervisor` / `dellivery-supervisor` — Support Supervisor.
 - `admin` / `dellivery-demo` — Ops Admin.
 
-Production overrides these passwords through Render environment keys (`OPS_PASSWORD`, `OPS_SUPERVISOR_PASSWORD`, `OPS_AGENT_PASSWORD`) and keeps real values out of the repository. Customer demo logins are visible in the ops queue/detail as AWB (ID) and phone (password).
+For the evaluation deployment, live demo credentials are documented in [Live deployment](#live-deployment); they are configured through Render environment keys (`OPS_PASSWORD`, `OPS_SUPERVISOR_PASSWORD`, `OPS_AGENT_PASSWORD`) and should be rotated after review. Customer demo logins are listed there and are also visible in the ops queue/detail as AWB (ID) and phone (password).
 
 | Capability | Agent | Supervisor | Admin |
 | --- | --- | --- | --- |
@@ -72,7 +106,7 @@ Production overrides these passwords through Render environment keys (`OPS_PASSW
 | Open / copy customer chat link | no | no | yes |
 | View brand rules | yes (read-only) | yes (read-only) | yes |
 | Edit brand rules | no | no | yes |
-| Load pilot conversation | no | no | yes |
+| Load NDR conversation | no | no | yes |
 
 Security properties enforced in `src/server/app.ts` and `src/server/views.ts`:
 
