@@ -8,6 +8,26 @@ import type {
   WriteIntentRecord,
 } from "./store.js";
 
+const RAW_URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+
+export function redactLinks(text: string): string {
+  return text.replace(RAW_URL_PATTERN, (match) => {
+    const trimmed = match.replace(/[.,;:!?]+$/, "");
+    return `[link]${match.slice(trimmed.length)}`;
+  });
+}
+
+function redactLinksDeep(value: unknown): unknown {
+  if (typeof value === "string") return redactLinks(value);
+  if (Array.isArray(value)) return value.map(redactLinksDeep);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, redactLinksDeep(entry)]),
+    );
+  }
+  return value;
+}
+
 export function opsSummary(conversation: ConversationPreview): Readonly<Record<string, unknown>> {
   return {
     id: conversation.id,
@@ -42,7 +62,7 @@ export function opsSummary(conversation: ConversationPreview): Readonly<Record<s
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     preview: {
-      body: conversation.previewBody,
+      body: conversation.previewBody === null ? null : redactLinks(conversation.previewBody),
       sender: conversation.previewSender,
       at: conversation.previewAt,
     },
@@ -77,9 +97,12 @@ function safeWriteIntent(
     attempts: intent.attempts,
     lastStatus: intent.lastStatus,
     errorCode: intent.errorCode,
-    errorMessage: intent.errorMessage,
+    errorMessage: intent.errorMessage === null ? null : redactLinks(intent.errorMessage),
     ...(includeDiagnostics
-      ? { idempotencyKey: intent.idempotencyKey, payload: intent.payload }
+      ? {
+          idempotencyKey: intent.idempotencyKey,
+          payload: redactLinksDeep(intent.payload),
+        }
       : {}),
     paymentLinkPresent:
       typeof response.payment_link === "string" && response.payment_link.trim() !== "",
@@ -163,14 +186,14 @@ export function opsDetail(
     messages: input.messages.map((message) => ({
       id: message.id,
       sender: message.sender,
-      body: message.body,
+      body: redactLinks(message.body),
       kind: message.kind,
       createdAt: message.createdAt,
     })),
     timeline: input.timeline.map((event) => ({
       id: event.id,
       eventType: event.eventType,
-      detail: event.detail,
+      detail: redactLinksDeep(event.detail),
       createdAt: event.createdAt,
     })),
     writeIntents: input.intents.map((intent) =>

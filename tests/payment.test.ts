@@ -983,17 +983,49 @@ describe("operator views hide payment links", () => {
       paymentState: "prepaid_pending",
       paymentLink: paymentUrl,
     });
-    const intentWithLink = makeIntent();
+    const intentWithLink = makeIntent({
+      errorMessage: `TMS response referenced ${paymentUrl} verbatim`,
+    });
     const intentWithEmptyLink = makeIntent({
       id: "wi_pay_2",
       response: { payment_link: "   " },
+      errorMessage: null,
     });
-    const summary = JSON.stringify(opsSummary(conversation));
+    const timeline = [
+      {
+        id: 1,
+        conversationId: conversation.id,
+        eventType: "payment_recheck_failed",
+        detail: {
+          state: "PREPAID_PENDING",
+          nested: { note: `gateway link ${paymentUrl} still pending` },
+        },
+        createdAt: new Date("2026-12-24T03:06:00.000Z"),
+      },
+    ];
+    const conversationWithPreview = {
+      ...conversation,
+      previewBody: `Pay here: ${paymentUrl} before the slot closes`,
+      previewSender: "agent",
+      previewAt: new Date("2026-12-24T03:05:00.000Z"),
+    };
+    const messages = [
+      {
+        id: 1,
+        conversationId: conversation.id,
+        sender: "agent" as const,
+        body: `Please pay securely here: ${paymentUrl}. Then reply paid.`,
+        kind: "payment_pending",
+        meta: null,
+        createdAt: new Date("2026-12-24T03:05:00.000Z"),
+      },
+    ];
+    const summary = JSON.stringify(opsSummary(conversationWithPreview));
     const detail = JSON.stringify(
       opsDetail({
         conversation,
-        messages: [],
-        timeline: [],
+        messages,
+        timeline,
         intents: [intentWithLink, intentWithEmptyLink],
         cost: { totalInr: 0, entries: [] },
       }),
@@ -1001,21 +1033,32 @@ describe("operator views hide payment links", () => {
     expect(summary).not.toContain(paymentUrl);
     expect(detail).not.toContain(paymentUrl);
     expect(summary).toContain('"paymentLinkPresent":true');
+    expect(summary).toContain('"body":"Pay here: [link] before the slot closes"');
+    expect(detail).toContain('"body":"Please pay securely here: [link]. Then reply paid."');
     const parsed = opsDetail({
       conversation,
-      messages: [],
-      timeline: [],
+      messages,
+      timeline,
       intents: [intentWithLink, intentWithEmptyLink],
       cost: { totalInr: 0, entries: [] },
-    }) as { writeIntents: Array<{ paymentLinkPresent: boolean }> };
+    }) as {
+      messages: Array<{ body: string }>;
+      writeIntents: Array<{ paymentLinkPresent: boolean }>;
+    };
     expect(parsed.writeIntents[0]?.paymentLinkPresent).toBe(true);
     expect(parsed.writeIntents[1]?.paymentLinkPresent).toBe(false);
+    expect(parsed.messages[0]?.body).toBe("Please pay securely here: [link]. Then reply paid.");
 
-    const blankLinkConversation = baseConversation({
-      status: "payment_pending",
-      paymentState: "prepaid_pending",
-      paymentLink: "   ",
-    });
+    const blankLinkConversation = {
+      ...baseConversation({
+        status: "payment_pending",
+        paymentState: "prepaid_pending",
+        paymentLink: "   ",
+      }),
+      previewBody: null,
+      previewSender: null,
+      previewAt: null,
+    };
     expect(JSON.stringify(opsSummary(blankLinkConversation))).toContain('"paymentLinkPresent":false');
     const blankDetail = opsDetail({
       conversation: blankLinkConversation,
