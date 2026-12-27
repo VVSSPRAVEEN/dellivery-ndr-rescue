@@ -53,6 +53,14 @@ export interface ConversationSummary {
   readonly customerName: string | null;
   readonly language: Language;
   readonly ndrReason: string;
+  readonly paymentMode: string | null;
+  readonly paymentState: string;
+  readonly paymentLinkPresent: boolean;
+  readonly paymentLinkSentAt: string | null;
+  readonly paymentConfirmedAt: string | null;
+  readonly paymentConfirmationSource: string | null;
+  readonly paymentLastCheckedAt: string | null;
+  readonly paymentNextCheckAt: string | null;
   readonly status: string;
   readonly outcomeAction: string | null;
   readonly pendingAction: string | null;
@@ -113,6 +121,13 @@ export interface ConversationDetail {
   readonly ndrReason: string;
   readonly ndrAttemptedAt: string | null;
   readonly paymentMode: string | null;
+  readonly paymentState: string;
+  readonly paymentLinkPresent: boolean;
+  readonly paymentLinkSentAt: string | null;
+  readonly paymentConfirmedAt: string | null;
+  readonly paymentConfirmationSource: string | null;
+  readonly paymentLastCheckedAt: string | null;
+  readonly paymentNextCheckAt: string | null;
   readonly codAmount: number | string | null;
   readonly address: Readonly<{
     line1: string | null;
@@ -148,6 +163,7 @@ export interface Metrics {
   readonly rto: number;
   readonly optedOut: number;
   readonly closed: number;
+  readonly paymentPending: number;
   readonly awaitingOps: number;
   readonly takeover: number;
   readonly reminders: number;

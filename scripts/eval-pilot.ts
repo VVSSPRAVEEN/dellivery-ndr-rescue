@@ -73,6 +73,7 @@ interface MockNdr {
 interface MockState {
   ndr: Map<string, MockNdr>;
   shipments: Map<string, MockShipment>;
+  paymentWriteModes: Map<string, string>;
   idempotency: Map<string, { status: number; body: unknown }>;
   writes: number;
   idempotentReplays: number;
@@ -168,8 +169,11 @@ function handleWrite(
       result = { status: 200, body: cloneShipment(shipment) };
     }
   } else if (action === "payment-mode") {
-    shipment.payment_mode = "PREPAID_PENDING";
-    shipment.payment_link = `https://pay.dellivery.example/eval/${awb}`;
+    const writeMode = state.paymentWriteModes.get(awb) ?? "PREPAID_PENDING";
+    shipment.payment_mode = writeMode;
+    if (writeMode === "PREPAID_PENDING" || writeMode === "PREPAID") {
+      shipment.payment_link = `https://pay.dellivery.example/eval/${awb}`;
+    }
     shipment.timeline.push({ at: nowIso, event: "PAYMENT_LINK_SENT" });
     result = { status: 200, body: cloneShipment(shipment) };
   } else if (action === "rto") {
@@ -191,6 +195,7 @@ async function startMockTms(rows: readonly PilotRow[]): Promise<MockTms> {
   const state: MockState = {
     ndr: new Map(),
     shipments: new Map(),
+    paymentWriteModes: new Map(),
     idempotency: new Map(),
     writes: 0,
     idempotentReplays: 0,
@@ -330,6 +335,233 @@ function normalized(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+interface GuardResult {
+  readonly name: string;
+  readonly passed: boolean;
+  readonly failures: readonly string[];
+}
+
+async function runPaymentGuardScenarios(input: {
+  readonly mock: MockTms;
+  readonly store: Store;
+  readonly conversations: ConversationService;
+  readonly writeback: Writeback;
+  readonly brand: string;
+  readonly city: string;
+}): Promise<readonly GuardResult[]> {
+  const results: GuardResult[] = [];
+  const record = (name: string, failures: string[]): void => {
+    results.push({ name, passed: failures.length === 0, failures });
+  };
+  const createGuard = async (
+    suffix: string,
+    awb: string,
+    paymentMode: string,
+  ): Promise<{ readonly awb: string; readonly apiKey: string; readonly conversationId: string }> => {
+    const nowIso = new Date().toISOString();
+    const apiKey = `tms_eval_guard_${suffix}_${randomBytes(4).toString("hex")}`;
+    input.mock.state.shipments.set(awb, {
+      awb,
+      brand: input.brand,
+      status: "NDR",
+      payment_mode: paymentMode,
+      cod_amount: 499,
+      address: { line1: "Guard address line", city: input.city, pincode: "560001" },
+      next_attempt: null,
+      opted_out: false,
+      timeline: [{ at: nowIso, event: "DELIVERY_FAILED", detail: "GUARD" }],
+    });
+    const created = await input.conversations.createFromNdr({
+      apiKey,
+      source: "eval",
+      ndr: {
+        ndr_id: `NDRGUARD${suffix}`,
+        awb,
+        brand: input.brand,
+        reason_code: "COD_NOT_READY",
+        courier_remark: "Guard scenario",
+        attempt_no: 1,
+        attempted_at: nowIso,
+        payment_mode: paymentMode,
+        cod_amount: 499,
+        customer: { name: "Guard Customer", phone: "9876543210", preferred_language: "en" },
+        address: { line1: "Guard address line", city: input.city, pincode: "560001" },
+      },
+    });
+    return { awb, apiKey, conversationId: created.conversation.id };
+  };
+
+  {
+    const failures: string[] = [];
+    const guard = await createGuard("UNKNOWN", "EVALGUARDUNKNOWN001", "COD");
+    input.mock.state.paymentWriteModes.set(guard.awb, "PREPAID_EXTRA");
+    const writesBefore = input.mock.state.writes;
+    const result = await input.writeback.execute({
+      conversationId: guard.conversationId,
+      awb: guard.awb,
+      apiKey: guard.apiKey,
+      action: "prepaid",
+      payload: { mode: "prepaid" },
+    });
+    const intents = await input.store.listWriteIntents(guard.conversationId);
+    const conversation = await input.store.getConversation(guard.conversationId);
+    if (result.kind !== "unknown") {
+      failures.push(`expected unknown result, got ${result.kind}`);
+    }
+    if (input.mock.state.writes - writesBefore !== 1) {
+      failures.push(`expected one POST attempt, got ${input.mock.state.writes - writesBefore}`);
+    }
+    if (intents[0]?.state !== "unknown") {
+      failures.push(`expected unknown intent, got ${intents[0]?.state ?? "none"}`);
+    }
+    if (conversation?.status === "rescued") {
+      failures.push("unknown payment mode was marked rescued");
+    }
+    record("unknown payment write result never rescues", failures);
+  }
+
+  {
+    const failures: string[] = [];
+    const guard = await createGuard("INELIGIBLE", "EVALGUARDNOCO001", "COD_EXTRA");
+    const writesBefore = input.mock.state.writes;
+    const result = await input.writeback.execute({
+      conversationId: guard.conversationId,
+      awb: guard.awb,
+      apiKey: guard.apiKey,
+      action: "prepaid",
+      payload: { mode: "prepaid" },
+    });
+    const intents = await input.store.listWriteIntents(guard.conversationId);
+    const conversation = await input.store.getConversation(guard.conversationId);
+    if (result.kind !== "failed" || result.code !== "PAYMENT_MODE_NOT_COD") {
+      failures.push(`expected PAYMENT_MODE_NOT_COD failure, got ${result.kind}/${"code" in result ? result.code : "none"}`);
+    }
+    if (input.mock.state.writes !== writesBefore) {
+      failures.push(`expected no POST for ineligible payment mode, got ${input.mock.state.writes - writesBefore}`);
+    }
+    if (intents[0]?.state !== "failed") {
+      failures.push(`expected failed intent, got ${intents[0]?.state ?? "none"}`);
+    }
+    if (conversation?.status === "rescued") {
+      failures.push("ineligible payment mode was marked rescued");
+    }
+    record("non-COD payment precheck never writes or rescues", failures);
+  }
+
+  {
+    const failures: string[] = [];
+    const guard = await createGuard("PENDING", "EVALGUARDPENDING01", "COD");
+    const writesBefore = input.mock.state.writes;
+    const pendingResult = await input.writeback.execute({
+      conversationId: guard.conversationId,
+      awb: guard.awb,
+      apiKey: guard.apiKey,
+      action: "prepaid",
+      payload: { mode: "prepaid" },
+    });
+    if (pendingResult.kind !== "payment_pending" || pendingResult.paymentLink === null) {
+      failures.push(`expected payment_pending with link, got ${pendingResult.kind}`);
+    } else {
+      const scheduledAt = new Date(Date.now() - 1000);
+      await input.store.updateConversation(guard.conversationId, {
+        status: "payment_pending",
+        pending: null,
+        needsOps: false,
+        paymentState: "prepaid_pending",
+        paymentLink: pendingResult.paymentLink,
+        paymentLinkSentAt: new Date(),
+        paymentLastCheckedAt: new Date(),
+        paymentNextCheckAt: scheduledAt,
+        reminderDueAt: null,
+        handoffDueAt: null,
+      });
+      const mockShipment = input.mock.state.shipments.get(guard.awb);
+      if (mockShipment !== undefined) mockShipment.payment_mode = "PREPAID";
+      const recheck = await input.conversations.reconcileDuePaymentRechecks(new Date());
+      const conversation = await input.store.getConversation(guard.conversationId);
+      const intents = await input.store.listWriteIntents(guard.conversationId);
+      const messages = await input.store.listMessages(guard.conversationId);
+      if (recheck.confirmed !== 1) {
+        failures.push(`expected one GET-only confirmation, got ${JSON.stringify(recheck)}`);
+      }
+      if (input.mock.state.writes - writesBefore !== 1) {
+        failures.push(`expected no second POST during recheck, writes=${input.mock.state.writes - writesBefore}`);
+      }
+      if (conversation?.status !== "rescued" || conversation.paymentState !== "prepaid") {
+        failures.push(`expected rescued/prepaid conversation, got ${conversation?.status ?? "missing"}/${conversation?.paymentState ?? "none"}`);
+      }
+      if (conversation?.paymentConfirmationSource !== "tms_get_reconciliation") {
+        failures.push(`expected GET confirmation source, got ${conversation?.paymentConfirmationSource ?? "none"}`);
+      }
+      if (intents[0]?.state !== "confirmed") {
+        failures.push(`expected confirmed intent, got ${intents[0]?.state ?? "none"}`);
+      }
+      if (!messages.some((message) => message.sender === "agent" && message.kind === "payment_confirmed")) {
+        failures.push("confirmation reply missing after GET-only recheck");
+      }
+    }
+    record("pending payment confirms via GET-only recheck without re-POST", failures);
+  }
+
+  {
+    const failures: string[] = [];
+    const guard = await createGuard("FAILCLOSED", "EVALGUARDFAILCLS001", "COD");
+    const writesBefore = input.mock.state.writes;
+    const pendingResult = await input.writeback.execute({
+      conversationId: guard.conversationId,
+      awb: guard.awb,
+      apiKey: guard.apiKey,
+      action: "prepaid",
+      payload: { mode: "prepaid" },
+    });
+    if (pendingResult.kind !== "payment_pending") {
+      failures.push(`expected payment_pending before recheck, got ${pendingResult.kind}`);
+    } else {
+      await input.store.updateConversation(guard.conversationId, {
+        status: "payment_pending",
+        pending: null,
+        needsOps: false,
+        paymentState: "prepaid_pending",
+        paymentLink: pendingResult.paymentLink,
+        paymentLinkSentAt: new Date(),
+        paymentLastCheckedAt: new Date(),
+        paymentNextCheckAt: new Date(Date.now() - 1000),
+        reminderDueAt: null,
+        handoffDueAt: null,
+      });
+      const mockShipment = input.mock.state.shipments.get(guard.awb);
+      if (mockShipment !== undefined) mockShipment.payment_mode = "COD";
+      const recheck = await input.conversations.reconcileDuePaymentRechecks(new Date());
+      const conversation = await input.store.getConversation(guard.conversationId);
+      const intents = await input.store.listWriteIntents(guard.conversationId);
+      if (recheck.failed !== 1 || recheck.confirmed !== 0 || recheck.pending !== 0) {
+        failures.push(`expected failed closed recheck, got ${JSON.stringify(recheck)}`);
+      }
+      if (input.mock.state.writes - writesBefore !== 1) {
+        failures.push(`expected no second POST after failed recheck, writes=${input.mock.state.writes - writesBefore}`);
+      }
+      if (
+        conversation?.status !== "needs_ops" ||
+        !conversation.needsOps ||
+        conversation.paymentState !== "cod" ||
+        conversation.paymentNextCheckAt !== null
+      ) {
+        failures.push(
+          `expected needs_ops/cod/no further checks, got ${conversation?.status ?? "missing"}/${conversation?.paymentState ?? "none"}/${String(conversation?.paymentNextCheckAt)}`,
+        );
+      }
+      if (intents[0]?.state !== "failed" || intents[0].errorCode !== "PAYMENT_NOT_CONFIRMED") {
+        failures.push(
+          `expected failed PAYMENT_NOT_CONFIRMED intent, got ${intents[0]?.state ?? "none"}/${intents[0]?.errorCode ?? "none"}`,
+        );
+      }
+    }
+    record("non-prepaid recheck fails closed without rescue or re-POST", failures);
+  }
+
+  return results;
+}
+
 async function main(): Promise<void> {
   const rootDir = process.cwd();
   loadEnvFileIfPresent();
@@ -430,6 +662,32 @@ async function main(): Promise<void> {
         }
       }
 
+      if (row.gold.action === "prepaid") {
+        const pendingConversation = await store.getConversation(conversationId);
+        const pendingIntents = await store.listWriteIntents(conversationId);
+        if (pendingConversation?.status !== "payment_pending") {
+          failures.push(`expected payment_pending after payment link, got ${pendingConversation?.status ?? "missing"}`);
+        }
+        if (pendingIntents.length !== 1 || pendingIntents[0]?.state !== "payment_pending") {
+          failures.push(`expected one payment_pending intent, got ${pendingIntents.map((intent) => intent.state).join(",") || "none"}`);
+        }
+        const mockShipment = mock.state.shipments.get(awb);
+        if (mockShipment !== undefined) {
+          mockShipment.payment_mode = "PREPAID";
+          mockShipment.timeline.push({
+            at: new Date().toISOString(),
+            event: "PAYMENT_CONFIRMED",
+            detail: "Simulated payment gateway confirmation",
+          });
+        }
+        const recheck = await conversations.reconcileDuePaymentRechecks(
+          new Date(Date.now() + config.paymentRecheckDelayMs + 1000),
+        );
+        if (recheck.confirmed !== 1) {
+          failures.push(`expected one confirmed payment recheck, got ${JSON.stringify(recheck)}`);
+        }
+      }
+
       const conversation = await store.getConversation(conversationId);
       const intents = await store.listWriteIntents(conversationId);
       const messages = await store.listMessages(conversationId);
@@ -464,9 +722,20 @@ async function main(): Promise<void> {
         }
       }
       if (row.gold.action === "prepaid") {
-        const lastAgent = [...messages].reverse().find((message) => message.sender === "agent");
-        if (lastAgent === undefined || !/https:\/\/pay\.dellivery\.example\//.test(lastAgent.body)) {
-          failures.push("prepaid success reply missing payment link");
+        const linkMessage = messages.find(
+          (message) =>
+            message.sender === "agent" &&
+            message.kind === "payment_pending" &&
+            /https:\/\/pay\.dellivery\.example\//.test(message.body),
+        );
+        if (linkMessage === undefined) {
+          failures.push("prepaid pending reply missing payment link");
+        }
+        const confirmedMessage = messages.find(
+          (message) => message.sender === "agent" && message.kind === "payment_confirmed",
+        );
+        if (confirmedMessage === undefined) {
+          failures.push("prepaid confirmation reply missing after verified recheck");
         }
       }
       if (row.gold.action === "no_reply") {
@@ -507,6 +776,7 @@ async function main(): Promise<void> {
         optedOut: metrics.optedOut,
         closed: metrics.closed,
         awaitingOps: metrics.awaitingOps,
+        paymentPending: metrics.paymentPending,
         reminders: metrics.reminders,
         outcomes: metrics.outcomes,
         intentStates: metrics.intentStates,
@@ -520,15 +790,25 @@ async function main(): Promise<void> {
       },
     };
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    const guardResults = await runPaymentGuardScenarios({
+      mock,
+      store,
+      conversations,
+      writeback,
+      brand: rows[0]?.brand ?? "Dellivery",
+      city: rows[0]?.city ?? "Bengaluru",
+    });
+    process.stdout.write(`\n${JSON.stringify({ paymentGuards: guardResults }, null, 2)}\n`);
     const failed = results.filter((result) => !result.passed);
+    const failedGuards = guardResults.filter((result) => !result.passed);
     if (failed.length > 0) {
       process.stdout.write("\nFailures:\n");
       for (const item of failed.slice(0, 30)) {
         process.stdout.write(`- ${item.id} [${item.action}/${item.language}]: ${item.failures.join("; ")}\n`);
       }
       if (failed.length > 30) process.stdout.write(`... ${failed.length - 30} more\n`);
-      process.exitCode = 1;
     }
+    if (failed.length > 0 || failedGuards.length > 0) process.exitCode = 1;
   } finally {
     if (tms !== null) await tms.close().catch(() => undefined);
     if (mock !== null) await mock.close().catch(() => undefined);

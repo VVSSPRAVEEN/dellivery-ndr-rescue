@@ -7,6 +7,7 @@ export interface StatusMeta {
 
 const STATUS_META: Readonly<Record<string, StatusMeta>> = {
   open: { label: "Open", tone: "info" },
+  payment_pending: { label: "Payment pending", tone: "warning" },
   needs_ops: { label: "Needs ops", tone: "warning" },
   rescued: { label: "Rescued", tone: "success" },
   rto: { label: "RTO", tone: "danger" },
@@ -20,6 +21,7 @@ export function statusMeta(status: string): StatusMeta {
 
 export const STATUS_OPTIONS = [
   "open",
+  "payment_pending",
   "needs_ops",
   "rescued",
   "rto",
@@ -56,6 +58,7 @@ export const ACTION_LABELS: Readonly<Record<string, string>> = {
 
 export const INTENT_STATE_LABELS: Readonly<Record<string, string>> = {
   pending: "Pending",
+  payment_pending: "Payment pending",
   confirmed: "Confirmed",
   failed: "Failed",
   unknown: "Unknown",
@@ -182,6 +185,12 @@ export function formatEventType(eventType: string): string {
     voice_call: "Voice follow-up called",
     voice_call_failed: "Voice follow-up failed",
     voice_call_skipped: "Voice follow-up skipped",
+    payment_pending: "Payment pending confirmed",
+    payment_confirmed: "Payment confirmed",
+    payment_recheck: "Payment status rechecked",
+    payment_recheck_failed: "Payment status recheck failed",
+    prepaid_offer_rejected: "Prepaid offer rejected",
+    prepaid_execution_rejected: "Prepaid conversion rejected",
     llm_interpretation: "LLM interpretation",
     assistant_unavailable: "Assistant unavailable",
     delivery_reality_checked: "Delivery reality checked",

@@ -336,12 +336,25 @@ export function ConversationDetailPanel({
             <div>
               <dt>Payment</dt>
               <dd>
-                {humanize(detail.paymentMode)}
+                {humanize(detail.paymentMode)} · {humanize(detail.paymentState)}
                 {detail.codAmount === null || detail.codAmount === undefined
                   ? ""
                   : ` · ₹${String(detail.codAmount)} COD`}
               </dd>
             </div>
+            {detail.paymentState !== "cod" ? (
+              <div>
+                <dt>Payment follow-up</dt>
+                <dd>
+                  {detail.paymentLinkPresent ? "Link sent" : "No link"} ·{" "}
+                  {detail.paymentConfirmedAt !== null
+                    ? `confirmed ${formatDateTime(detail.paymentConfirmedAt)}`
+                    : detail.paymentNextCheckAt !== null
+                      ? `next check ${formatDateTime(detail.paymentNextCheckAt)}`
+                      : "not confirmed"}
+                </dd>
+              </div>
+            ) : null}
             <div>
               <dt>NDR attempted</dt>
               <dd>{formatDateTime(detail.ndrAttemptedAt)}</dd>

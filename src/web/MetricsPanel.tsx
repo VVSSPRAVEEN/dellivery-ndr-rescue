@@ -126,7 +126,8 @@ export function MetricsPanel({
               in progress after contact · {metrics.engaged} of {metrics.total} customers have replied
             </p>
             <p className="metric-foot">
-              {metrics.awaitingOps} waiting for ops · {metrics.takeover} in takeover
+              {metrics.awaitingOps} waiting for ops · {metrics.takeover} in takeover ·{" "}
+              {metrics.paymentPending} awaiting payment
             </p>
           </article>
         )}
@@ -162,6 +163,10 @@ export function MetricsPanel({
         <span className="status-strip__item" role="listitem">
           <span>In progress</span>
           <strong>{metrics.active}</strong>
+        </span>
+        <span className="status-strip__item" role="listitem">
+          <span>Payment pending</span>
+          <strong>{metrics.paymentPending}</strong>
         </span>
         <span className="status-strip__item" role="listitem">
           <span>In takeover</span>

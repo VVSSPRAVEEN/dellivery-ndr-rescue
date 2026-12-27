@@ -16,6 +16,15 @@ export function opsSummary(conversation: ConversationPreview): Readonly<Record<s
     customerName: conversation.customerName,
     language: conversation.language,
     ndrReason: conversation.ndrReason,
+    paymentMode: conversation.paymentMode,
+    paymentState: conversation.paymentState,
+    paymentLinkPresent:
+      typeof conversation.paymentLink === "string" && conversation.paymentLink.trim() !== "",
+    paymentLinkSentAt: conversation.paymentLinkSentAt,
+    paymentConfirmedAt: conversation.paymentConfirmedAt,
+    paymentConfirmationSource: conversation.paymentConfirmationSource,
+    paymentLastCheckedAt: conversation.paymentLastCheckedAt,
+    paymentNextCheckAt: conversation.paymentNextCheckAt,
     status: conversation.status,
     outcomeAction: conversation.outcomeAction,
     pendingAction: conversation.pending?.action ?? null,
@@ -72,7 +81,8 @@ function safeWriteIntent(
     ...(includeDiagnostics
       ? { idempotencyKey: intent.idempotencyKey, payload: intent.payload }
       : {}),
-    paymentLinkPresent: typeof response.payment_link === "string",
+    paymentLinkPresent:
+      typeof response.payment_link === "string" && response.payment_link.trim() !== "",
     nextAttempt,
     nextRetryAt: intent.nextRetryAt,
     confirmedAt: intent.confirmedAt,
@@ -121,6 +131,13 @@ export function opsDetail(
     ndrReason: c.ndrReason,
     ndrAttemptedAt: c.ndrAttemptedAt,
     paymentMode: c.paymentMode,
+    paymentState: c.paymentState,
+    paymentLinkPresent: typeof c.paymentLink === "string" && c.paymentLink.trim() !== "",
+    paymentLinkSentAt: c.paymentLinkSentAt,
+    paymentConfirmedAt: c.paymentConfirmedAt,
+    paymentConfirmationSource: c.paymentConfirmationSource,
+    paymentLastCheckedAt: c.paymentLastCheckedAt,
+    paymentNextCheckAt: c.paymentNextCheckAt,
     codAmount: c.codAmount,
     address: {
       line1: c.addressLine1,

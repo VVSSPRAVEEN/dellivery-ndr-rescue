@@ -69,7 +69,7 @@ const ndrSchema = z
     courier_remark: z.string().default(""),
     attempt_no: z.number().default(1),
     attempted_at: z.string(),
-    payment_mode: z.string().default("COD"),
+    payment_mode: z.string().default("UNKNOWN"),
     cod_amount: z.number().default(0),
     customer: z.object({
       name: z.string(),
@@ -388,6 +388,7 @@ export class TmsClient {
       path,
       body,
       idempotencyKey,
+      action !== "prepaid",
     );
     if (outcome.kind === "network") {
       return {
@@ -431,8 +432,9 @@ export class TmsClient {
     path: string,
     body?: unknown,
     idempotencyKey?: string,
+    retryable = true,
   ): Promise<TmsSendOutcome> {
-    const maxAttempts = Math.max(1, this.#config.maxAttempts);
+    const maxAttempts = retryable ? Math.max(1, this.#config.maxAttempts) : 1;
     let last: TmsSendOutcome = { kind: "network", message: "No attempt made" };
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       await this.#limiter.acquire(apiKey);

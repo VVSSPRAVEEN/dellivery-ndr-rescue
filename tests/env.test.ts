@@ -2,7 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../src/server/config.js";
 import { loadEnvFileIfPresent } from "../src/server/env.js";
+
+const configEnv = {
+  NODE_ENV: "test",
+  LOG_LEVEL: "silent",
+  APP_SECRET: "config-test-application-secret-0123456789",
+  SESSION_SECRET: "config-test-session-secret-0123456789",
+};
 
 describe("loadEnvFileIfPresent", () => {
   const dirs: string[] = [];
@@ -50,5 +58,41 @@ describe("loadEnvFileIfPresent", () => {
     expect(target.NDR_ENV_EXISTING).toBe("from-process");
     expect(target["NOT VALID LINE"]).toBeUndefined();
     expect(target["1BAD"]).toBeUndefined();
+  });
+});
+
+describe("public voice callback configuration", () => {
+  it("uses PUBLIC_BASE_URL, otherwise falls back to RENDER_EXTERNAL_URL", () => {
+    expect(
+      loadConfig({
+        ...configEnv,
+        PUBLIC_BASE_URL: "https://public.example.test/",
+        RENDER_EXTERNAL_URL: "https://render.example.test/",
+      }).publicBaseUrl,
+    ).toBe("https://public.example.test");
+    expect(
+      loadConfig({ ...configEnv, RENDER_EXTERNAL_URL: "https://render.example.test/" })
+        .publicBaseUrl,
+    ).toBe("https://render.example.test");
+    expect(
+      loadConfig({
+        ...configEnv,
+        PUBLIC_BASE_URL: "",
+        RENDER_EXTERNAL_URL: "https://render.example.test/",
+      }).publicBaseUrl,
+    ).toBe("https://render.example.test");
+    expect(loadConfig(configEnv).publicBaseUrl).toBe("");
+  });
+
+  it("rejects non-HTTPS public callback origins or origins with a path", () => {
+    expect(() =>
+      loadConfig({ ...configEnv, PUBLIC_BASE_URL: "http://public.example.test" }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...configEnv, PUBLIC_BASE_URL: "https://public.example.test/app" }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...configEnv, PUBLIC_BASE_URL: "https://user:pass@public.example.test" }),
+    ).toThrow();
   });
 });

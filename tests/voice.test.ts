@@ -1,6 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
+import { buildApp } from "../src/server/app.js";
 import { loadConfig } from "../src/server/config.js";
 import { ConversationService } from "../src/server/conversation.js";
 import { encryptSecret } from "../src/server/crypto.js";
@@ -9,10 +10,14 @@ import { renderVoiceReminder } from "../src/server/templates.js";
 import type { TmsClient } from "../src/server/tms.js";
 import {
   TwilioVoiceCaller,
+  VOICE_TWIML_PATH,
   buildVoiceCaller,
   buildVoiceTwiml,
+  buildVoiceTwimlCallbackUrl,
+  createVoiceTwimlToken,
   isVoiceQuietHour,
   normalizeIndianPhone,
+  verifyVoiceTwimlToken,
 } from "../src/server/voice.js";
 import type { VoiceCallResult, VoiceCaller } from "../src/server/voice.js";
 import type { Writeback } from "../src/server/writeback.js";
@@ -27,6 +32,7 @@ const config = loadConfig({
   TWILIO_ACCOUNT_SID: "AC123",
   TWILIO_AUTH_TOKEN: "token-123",
   TWILIO_FROM_NUMBER: "+919999999999",
+  PUBLIC_BASE_URL: "https://ndr.example.test",
 });
 const tmsKeyEnc = encryptSecret("voice-test-key", TEST_SECRET);
 
@@ -191,14 +197,34 @@ describe("Twilio voice caller", () => {
     expect(isVoiceQuietHour(new Date("2026-12-26T15:30:00.000Z"), 9, 9)).toBe(false);
   });
 
-  it("requires the explicit enable flag and complete credentials", () => {
+  it("requires the explicit enable flag, complete credentials and an HTTPS callback URL", () => {
     expect(buildVoiceCaller(config)).not.toBeNull();
     expect(buildVoiceCaller({ ...config, voiceCallsEnabled: false })).toBeNull();
     expect(buildVoiceCaller({ ...config, twilioAuthToken: "  " })).toBeNull();
     expect(buildVoiceCaller({ ...config, twilioFromNumber: "" })).toBeNull();
+    expect(buildVoiceCaller({ ...config, publicBaseUrl: "" })).toBeNull();
+    expect(buildVoiceCaller({ ...config, publicBaseUrl: "http://ndr.example.test" })).toBeNull();
+    expect(buildVoiceCaller({ ...config, appSecret: "  " })).toBeNull();
   });
 
-  it("posts form-encoded Twilio Calls requests and returns the initiated SID", async () => {
+  it("signs, verifies and expires TwiML callback tokens", () => {
+    const nowMs = Date.parse("2026-12-27T00:00:00.000Z");
+    const token = createVoiceTwimlToken(
+      { language: "hi", text: renderVoiceReminder("hi") },
+      TEST_SECRET,
+      nowMs,
+    );
+    expect(verifyVoiceTwimlToken(token, TEST_SECRET, nowMs)).toEqual({
+      language: "hi",
+      text: renderVoiceReminder("hi"),
+    });
+    expect(verifyVoiceTwimlToken(token, "wrong-secret", nowMs)).toBeNull();
+    expect(verifyVoiceTwimlToken(`${token}x`, TEST_SECRET, nowMs)).toBeNull();
+    expect(verifyVoiceTwimlToken("not-a-token", TEST_SECRET, nowMs)).toBeNull();
+    expect(verifyVoiceTwimlToken(token, TEST_SECRET, nowMs + 16 * 60 * 1000)).toBeNull();
+  });
+
+  it("posts form-encoded URL-mode Twilio Calls requests with no inline TwiML", async () => {
     let requestPath = "";
     let authHeader = "";
     let contentType = "";
@@ -217,6 +243,8 @@ describe("Twilio voice caller", () => {
           accountSid: "AC123",
           authToken: "token-123",
           fromNumber: "+919999999999",
+          publicBaseUrl: "https://ndr.example.test/",
+          signingSecret: TEST_SECRET,
           apiBaseUrl: baseUrl,
           timeoutMs: 2000,
         });
@@ -233,8 +261,15 @@ describe("Twilio voice caller", () => {
     expect(contentType).toContain("application/x-www-form-urlencoded");
     expect(form.get("To")).toBe("+919876543210");
     expect(form.get("From")).toBe("+919999999999");
-    expect(form.get("Twiml")).toContain('language="hi-IN"');
-    expect(form.get("Twiml")).toContain(renderVoiceReminder("hi"));
+    expect(form.get("Twiml")).toBeNull();
+    const callback = new URL(form.get("Url") ?? "");
+    expect(`${callback.origin}${callback.pathname}`).toBe(
+      `https://ndr.example.test${VOICE_TWIML_PATH}`,
+    );
+    expect(callback.searchParams.get("token")).toBeTruthy();
+    expect(
+      verifyVoiceTwimlToken(callback.searchParams.get("token") ?? "", TEST_SECRET),
+    ).toEqual({ language: "hi", text: renderVoiceReminder("hi") });
   });
 
   it("returns a structured failure for non-2xx responses", async () => {
@@ -248,6 +283,8 @@ describe("Twilio voice caller", () => {
           accountSid: "AC123",
           authToken: "bad-token",
           fromNumber: "+919999999999",
+          publicBaseUrl: "https://ndr.example.test",
+          signingSecret: TEST_SECRET,
           apiBaseUrl: baseUrl,
           timeoutMs: 2000,
         });
@@ -263,6 +300,53 @@ describe("Twilio voice caller", () => {
         });
       },
     );
+  });
+});
+
+describe("voice TwiML callback route", () => {
+  it("serves signed TwiML without authentication and rejects bad tokens", async () => {
+    const app = await buildApp({
+      config,
+      store: { pool: { query: vi.fn(async () => ({ rows: [] })) } } as unknown as Store,
+      tms: {} as unknown as TmsClient,
+      conversations: {} as unknown as ConversationService,
+      logger: false,
+    });
+    try {
+      const token = createVoiceTwimlToken(
+        { language: "ta", text: renderVoiceReminder("ta") },
+        TEST_SECRET,
+      );
+      const callbackUrl = buildVoiceTwimlCallbackUrl("https://ndr.example.test", token);
+      const callback = new URL(callbackUrl);
+      const path = `${callback.pathname}${callback.search}`;
+      const getResponse = await app.inject({
+        method: "GET",
+        url: `${callback.pathname}${callback.search}`,
+      });
+      expect(getResponse.statusCode).toBe(200);
+      expect(getResponse.headers["content-type"]).toContain("text/xml");
+      expect(getResponse.headers["cache-control"]).toBe("no-store");
+      expect(getResponse.body).toContain('language="ta-IN"');
+      expect(getResponse.body).toContain(renderVoiceReminder("ta"));
+
+      const postResponse = await app.inject({
+        method: "POST",
+        url: `${callback.pathname}${callback.search}`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: "CallSid=CA123&From=%2B919999999999&To=%2B919876543210",
+      });
+      expect(postResponse.statusCode).toBe(200);
+      expect(postResponse.headers["content-type"]).toContain("text/xml");
+      expect(postResponse.body).toContain(renderVoiceReminder("ta"));
+      const bad = await app.inject({
+        method: "GET",
+        url: `${VOICE_TWIML_PATH}?token=not-a-token`,
+      });
+      expect(bad.statusCode).toBe(403);
+    } finally {
+      await app.close();
+    }
   });
 });
 

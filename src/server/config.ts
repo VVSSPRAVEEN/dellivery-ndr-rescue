@@ -5,6 +5,29 @@ const booleanString = z
   .enum(["true", "false", "1", "0"])
   .transform((value) => value === "true" || value === "1");
 
+const optionalHttpsOrigin = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z
+    .string()
+    .trim()
+    .url()
+    .refine(
+      (value) => {
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "https:" &&
+          parsed.username === "" &&
+          parsed.password === "" &&
+          parsed.pathname === "/" &&
+          parsed.search === "" &&
+          parsed.hash === ""
+        );
+      },
+      { message: "must be an HTTPS origin without path, query or credentials" },
+    )
+    .optional(),
+);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
@@ -67,9 +90,15 @@ const envSchema = z.object({
   REALITY_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).default(3500),
   REALITY_CACHE_TTL_MS: z.coerce.number().int().min(1000).max(86_400_000).default(900_000),
   VOICE_CALLS_ENABLED: booleanString.default(false),
+  WHATSAPP_ENABLED: booleanString.optional(),
   TWILIO_ACCOUNT_SID: z.string().trim().optional(),
   TWILIO_AUTH_TOKEN: z.string().optional(),
   TWILIO_FROM_NUMBER: z.string().trim().optional(),
+  TWILIO_WHATSAPP_FROM: z.string().trim().optional(),
+  TWILIO_WHATSAPP_TEMPLATE_SID: z.string().trim().optional(),
+  PUBLIC_BASE_URL: optionalHttpsOrigin,
+  RENDER_EXTERNAL_URL: optionalHttpsOrigin,
+  PAYMENT_RECHECK_DELAY_MS: z.coerce.number().int().min(1000).max(86_400_000).default(300_000),
   VOICE_FOLLOWUP_DELAY_MS: z.coerce.number().int().min(0).max(86_400_000).default(600_000),
   VOICE_QUIET_START_HOUR: z.coerce.number().int().min(0).max(23).default(21),
   VOICE_QUIET_END_HOUR: z.coerce.number().int().min(0).max(23).default(9),
@@ -105,6 +134,7 @@ export interface AppConfig {
   readonly evalHooksEnabled: boolean;
   readonly reminderDelayMs: number;
   readonly handoffDelayMs: number;
+  readonly paymentRecheckDelayMs: number;
   readonly schedulerIntervalMs: number;
   readonly runScheduler: boolean;
   readonly outboundMessageCostInr: number;
@@ -123,9 +153,13 @@ export interface AppConfig {
   readonly realityTimeoutMs: number;
   readonly realityCacheTtlMs: number;
   readonly voiceCallsEnabled: boolean;
+  readonly whatsappEnabled: boolean;
   readonly twilioAccountSid: string;
   readonly twilioAuthToken: string;
   readonly twilioFromNumber: string;
+  readonly twilioWhatsAppFrom: string;
+  readonly twilioWhatsAppTemplateSid: string | null;
+  readonly publicBaseUrl: string;
   readonly voiceFollowupDelayMs: number;
   readonly voiceQuietStartHour: number;
   readonly voiceQuietEndHour: number;
@@ -183,6 +217,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   const llmApiKey = (value.LLM_API_KEY ?? "").trim();
   const exaApiKey = (value.EXA_API_KEY ?? "").trim();
+  const publicBaseUrl = (value.PUBLIC_BASE_URL ?? value.RENDER_EXTERNAL_URL ?? "").replace(
+    /\/+$/,
+    "",
+  );
   return {
     nodeEnv: value.NODE_ENV,
     port: value.PORT,
@@ -205,6 +243,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     evalHooksEnabled: value.ENABLE_EVAL_HOOKS ?? evalDefault,
     reminderDelayMs: value.REMINDER_DELAY_MS,
     handoffDelayMs: value.HANDOFF_DELAY_MS,
+    paymentRecheckDelayMs: value.PAYMENT_RECHECK_DELAY_MS,
     schedulerIntervalMs: value.SCHEDULER_INTERVAL_MS,
     runScheduler: value.RUN_SCHEDULER,
     outboundMessageCostInr: value.OUTBOUND_MESSAGE_COST_INR,
@@ -226,9 +265,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     realityTimeoutMs: value.REALITY_TIMEOUT_MS,
     realityCacheTtlMs: value.REALITY_CACHE_TTL_MS,
     voiceCallsEnabled: value.VOICE_CALLS_ENABLED,
+    whatsappEnabled:
+      value.WHATSAPP_ENABLED ?? (value.TWILIO_WHATSAPP_FROM ?? "").trim() !== "",
     twilioAccountSid: value.TWILIO_ACCOUNT_SID ?? "",
     twilioAuthToken: value.TWILIO_AUTH_TOKEN ?? "",
     twilioFromNumber: value.TWILIO_FROM_NUMBER ?? "",
+    twilioWhatsAppFrom: value.TWILIO_WHATSAPP_FROM ?? "",
+    twilioWhatsAppTemplateSid:
+      (value.TWILIO_WHATSAPP_TEMPLATE_SID ?? "").trim() === ""
+        ? null
+        : (value.TWILIO_WHATSAPP_TEMPLATE_SID ?? "").trim(),
+    publicBaseUrl,
     voiceFollowupDelayMs: value.VOICE_FOLLOWUP_DELAY_MS,
     voiceQuietStartHour: value.VOICE_QUIET_START_HOUR,
     voiceQuietEndHour: value.VOICE_QUIET_END_HOUR,

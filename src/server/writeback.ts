@@ -1,10 +1,12 @@
 import type {
   Action,
+  PaymentState,
   Shipment,
   ShipmentNextAttempt,
   Slot,
   WritePayload,
 } from "../shared/domain.js";
+import { normalizePaymentState } from "../shared/domain.js";
 import { hashKey, randomToken } from "./crypto.js";
 import type { Store, WriteIntentRecord } from "./store.js";
 import type { TmsClient } from "./tms.js";
@@ -42,6 +44,14 @@ export type WriteResult =
       readonly kind: "precheck_unavailable";
       readonly code: string;
       readonly message: string;
+    }
+  | {
+      readonly kind: "payment_pending";
+      readonly code: "PAYMENT_PENDING";
+      readonly message: string;
+      readonly paymentLink: string | null;
+      readonly verifiedBy: "response" | "reconcile";
+      readonly paymentState: Extract<PaymentState, "prepaid_pending">;
     };
 
 export interface ExecuteWriteInput {
@@ -126,8 +136,8 @@ function isRtoStatus(status: string | null): boolean {
   return status !== null && /RTO/i.test(status);
 }
 
-function isPrepaidMode(mode: string | null): boolean {
-  return mode !== null && /^PREPAID/i.test(mode);
+function shipmentPaymentState(mode: string | null | undefined): PaymentState {
+  return normalizePaymentState(mode ?? null);
 }
 
 function verifyState(
@@ -154,8 +164,8 @@ function verifyState(
     case "address_update":
       return { ok: addressMatches(state, payload), paymentLink, nextAttempt };
     case "prepaid": {
-      const mode = stringValue(state, "payment_mode");
-      return { ok: isPrepaidMode(mode), paymentLink, nextAttempt };
+      const mode = shipmentPaymentState(stringValue(state, "payment_mode"));
+      return { ok: mode === "prepaid", paymentLink, nextAttempt };
     }
     case "rto": {
       const timeline = Array.isArray(state.timeline) ? state.timeline : [];
@@ -193,7 +203,9 @@ function classifyPrecheck(
     if (shipment.next_attempt !== null && shipment.next_attempt !== undefined) return "conflict";
     return "proceed";
   }
-  if (action === "prepaid" && isPrepaidMode(shipment.payment_mode ?? null)) return "already";
+  if (action === "prepaid" && shipmentPaymentState(shipment.payment_mode) === "prepaid") {
+    return "already";
+  }
   if (action === "rto" && isRtoStatus(shipment.status)) return "already";
   if (action === "opt_out" && shipment.opted_out === true) return "already";
   return "proceed";
@@ -255,6 +267,18 @@ function successFromIntent(intent: WriteIntentRecord): WriteResult {
   };
 }
 
+function pendingFromIntent(intent: WriteIntentRecord): WriteResult {
+  const response = intent.response ?? {};
+  return {
+    kind: "payment_pending",
+    code: "PAYMENT_PENDING",
+    message: "Prepaid conversion is awaiting payment confirmation",
+    paymentLink: paymentLinkOf(response),
+    verifiedBy: "reconcile",
+    paymentState: "prepaid_pending",
+  };
+}
+
 function conflictFromIntent(intent: WriteIntentRecord): WriteResult {
   const response = intent.response ?? {};
   return {
@@ -300,6 +324,7 @@ export class Writeback implements WritebackService {
     const { conversationId, awb, apiKey, action, payload } = input;
     const key = idempotencyKeyFor(awb, action, payload);
     let intent = await this.#store.getWriteIntentByKey(key);
+    let created = false;
     if (intent === null) {
       try {
         intent = await this.#store.insertWriteIntent({
@@ -310,6 +335,7 @@ export class Writeback implements WritebackService {
           idempotencyKey: key,
           payload,
         });
+        created = true;
       } catch (error) {
         if (!isUniqueViolation(error)) throw error;
         intent = await this.#store.getWriteIntentByKey(key);
@@ -319,6 +345,7 @@ export class Writeback implements WritebackService {
 
     if (intent.state === "confirmed") return successFromIntent(intent);
     if (intent.state === "conflict") return conflictFromIntent(intent);
+    if (intent.state === "payment_pending") return pendingFromIntent(intent);
     if (intent.state === "failed" && intent.nextRetryAt === null) {
       return {
         kind: "failed",
@@ -327,6 +354,33 @@ export class Writeback implements WritebackService {
         message: intent.errorMessage ?? "The write could not be applied",
       };
     }
+    if (
+      (intent.state === "unknown" || intent.state === "failed") &&
+      intent.nextRetryAt !== null &&
+      intent.nextRetryAt.getTime() > Date.now()
+    ) {
+      return {
+        kind: "unknown",
+        code: "WRITE_RETRY_SCHEDULED",
+        status: intent.lastStatus,
+        message: "A write retry or reconciliation is already scheduled",
+      };
+    }
+    if (action === "prepaid" && !created && intent.state !== "pending") {
+      if (
+        intent.state === "in_progress" &&
+        intent.nextRetryAt !== null &&
+        intent.nextRetryAt.getTime() > Date.now()
+      ) {
+        return {
+          kind: "unknown",
+          code: "WRITE_IN_PROGRESS",
+          status: intent.lastStatus,
+          message: "A write for this change is already in progress",
+        };
+      }
+      return this.#reconcilePrepaidExisting(input, intent);
+    }
 
     const claimed = await this.#store.claimWriteIntent(intent.id, CLAIM_LEASE_MS);
     if (claimed === null) {
@@ -334,6 +388,7 @@ export class Writeback implements WritebackService {
       if (latest?.state === "confirmed") return successFromIntent(latest);
       if (latest?.state === "conflict") return conflictFromIntent(latest);
       if (
+        latest?.state === "payment_pending" ||
         latest?.state === "unknown" ||
         (latest?.state === "failed" && latest.nextRetryAt !== null)
       ) {
@@ -456,6 +511,24 @@ export class Writeback implements WritebackService {
       });
       return { kind: "conflict", code, message, existingNextAttempt: existing };
     }
+    if (action === "prepaid") {
+      const paymentState = shipmentPaymentState(shipment.payment_mode);
+      if (paymentState === "prepaid_pending") {
+        return this.#recordPaymentPending(intent, shipmentAsState(shipment), "reconcile");
+      }
+      if (paymentState !== "cod") {
+        const message = "Prepaid conversion requires an exact COD shipment state";
+        const state = shipmentAsState(shipment);
+        await this.#store.updateWriteIntent(intent.id, {
+          state: "failed",
+          errorCode: "PAYMENT_MODE_NOT_COD",
+          errorMessage: message,
+          response: state,
+          nextRetryAt: null,
+        });
+        return { kind: "failed", code: "PAYMENT_MODE_NOT_COD", status: null, message };
+      }
+    }
 
     const attempts = intent.attempts + 1;
     await this.#store.updateWriteIntent(intent.id, {
@@ -573,6 +646,13 @@ export class Writeback implements WritebackService {
     intent: WriteIntentRecord,
     state: BodyRecord,
   ): Promise<WriteResult | null> {
+    if (input.action === "prepaid") {
+      const paymentState = shipmentPaymentState(stringValue(state, "payment_mode"));
+      if (paymentState === "prepaid_pending") {
+        return this.#recordPaymentPending(intent, state, "reconcile");
+      }
+      if (paymentState !== "prepaid") return null;
+    }
     const verified = verifyState(input.action, input.payload, state);
     if (!verified.ok) return null;
     await this.#store.updateWriteIntent(intent.id, {
@@ -584,6 +664,84 @@ export class Writeback implements WritebackService {
       confirmedAt: new Date(),
     });
     return successFromRecord(state, "reconcile");
+  }
+
+  async #recordPaymentPending(
+    intent: WriteIntentRecord,
+    state: BodyRecord,
+    verifiedBy: "response" | "reconcile",
+  ): Promise<WriteResult> {
+    await this.#store.updateWriteIntent(intent.id, {
+      state: "payment_pending",
+      errorCode: "PAYMENT_PENDING",
+      errorMessage: "Prepaid conversion is awaiting payment confirmation",
+      response: state,
+      nextRetryAt: null,
+    });
+    return {
+      kind: "payment_pending",
+      code: "PAYMENT_PENDING",
+      message: "Prepaid conversion is awaiting payment confirmation",
+      paymentLink: paymentLinkOf(state),
+      verifiedBy,
+      paymentState: "prepaid_pending",
+    };
+  }
+
+  async #reconcilePrepaidExisting(
+    input: ExecuteWriteInput,
+    intent: WriteIntentRecord,
+  ): Promise<WriteResult> {
+    let shipment: Shipment;
+    try {
+      shipment = await this.#tms.getShipment(input.apiKey, input.awb);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Shipment state unavailable";
+      const attempts = intent.attempts + 1;
+      await this.#store.updateWriteIntent(intent.id, {
+        state: intent.state === "failed" ? "failed" : "unknown",
+        attempts,
+        errorCode: "PAYMENT_RECONCILE_UNAVAILABLE",
+        errorMessage: message.slice(0, 200),
+        lastStatus: null,
+        nextRetryAt: nextRetryAt(attempts),
+      });
+      return {
+        kind: "precheck_unavailable",
+        code: "PAYMENT_RECONCILE_UNAVAILABLE",
+        message: "Could not read the shipment state while reconciling prepaid conversion",
+      };
+    }
+
+    const state = shipmentAsState(shipment);
+    const paymentState = shipmentPaymentState(shipment.payment_mode);
+    if (paymentState === "prepaid") {
+      await this.#store.updateWriteIntent(intent.id, {
+        state: "confirmed",
+        errorCode: null,
+        errorMessage: null,
+        response: state,
+        nextRetryAt: null,
+        confirmedAt: new Date(),
+      });
+      return successFromRecord(state, "reconcile");
+    }
+    if (paymentState === "prepaid_pending") {
+      return this.#recordPaymentPending(intent, state, "reconcile");
+    }
+    const message =
+      paymentState === "cod"
+        ? "Shipment remains COD; prepaid conversion was not applied and will not be re-sent automatically"
+        : "Shipment payment mode is not eligible for prepaid conversion";
+    const code = paymentState === "cod" ? "PAYMENT_NOT_CONFIRMED" : "PAYMENT_MODE_NOT_COD";
+    await this.#store.updateWriteIntent(intent.id, {
+      state: "failed",
+      errorCode: code,
+      errorMessage: message,
+      response: state,
+      nextRetryAt: null,
+    });
+    return { kind: "failed", code, status: intent.lastStatus, message };
   }
 
   async #reconcile(

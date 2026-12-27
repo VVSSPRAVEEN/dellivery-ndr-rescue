@@ -1,4 +1,5 @@
-import type { Language } from "../shared/domain.js";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { LANGUAGES, type Language } from "../shared/domain.js";
 import type { AppConfig } from "./config.js";
 
 export type VoiceCallResult =
@@ -26,13 +27,30 @@ export interface TwilioVoiceCallerConfig {
   readonly accountSid: string;
   readonly authToken: string;
   readonly fromNumber: string;
+  readonly publicBaseUrl: string;
+  readonly signingSecret: string;
   readonly apiBaseUrl?: string;
   readonly timeoutMs?: number;
+}
+
+interface VoiceTwimlTokenPayload {
+  readonly v: 1;
+  readonly l: Language;
+  readonly t: string;
+  readonly e: number;
+}
+
+export interface VoiceTwimlPayload {
+  readonly language: Language;
+  readonly text: string;
 }
 
 const DEFAULT_TWILIO_BASE_URL = "https://api.twilio.com";
 const DEFAULT_TWILIO_TIMEOUT_MS = 8000;
 const IST_OFFSET_MS = 330 * 60 * 1000;
+const VOICE_TWIML_TOKEN_TTL_SECONDS = 15 * 60;
+const MAX_VOICE_TEXT_LENGTH = 2000;
+export const VOICE_TWIML_PATH = "/api/voice/twiml";
 
 
 /**
@@ -85,6 +103,73 @@ export function buildVoiceTwiml(language: Language, text: string): string {
   return `<Response><Say language="${voiceLocale(language)}" voice="${voiceName(language)}">${escapeXml(text)}</Say><Hangup/></Response>`;
 }
 
+function signVoiceToken(encodedPayload: string, signingSecret: string): string {
+  if (signingSecret === "") return "";
+  return createHmac("sha256", signingSecret).update(encodedPayload).digest("base64url");
+}
+
+export function createVoiceTwimlToken(
+  input: Pick<VoiceCallInput, "language" | "text">,
+  signingSecret: string,
+  nowMs: number = Date.now(),
+): string {
+  if (signingSecret === "") throw new Error("Voice TwiML signing secret is required");
+  const payload: VoiceTwimlTokenPayload = {
+    v: 1,
+    l: input.language,
+    t: input.text,
+    e: Math.floor(nowMs / 1000) + VOICE_TWIML_TOKEN_TTL_SECONDS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${encoded}.${signVoiceToken(encoded, signingSecret)}`;
+}
+
+export function verifyVoiceTwimlToken(
+  token: string,
+  signingSecret: string,
+  nowMs: number = Date.now(),
+): VoiceTwimlPayload | null {
+  if (token === "" || signingSecret === "") return null;
+  const separator = token.indexOf(".");
+  if (separator <= 0 || separator !== token.lastIndexOf(".")) return null;
+  const encoded = token.slice(0, separator);
+  const receivedSignature = token.slice(separator + 1);
+  if (encoded === "" || receivedSignature === "") return null;
+
+  const expectedSignature = signVoiceToken(encoded, signingSecret);
+  const received = Buffer.from(receivedSignature, "utf8");
+  const expected = Buffer.from(expectedSignature, "utf8");
+  if (received.length !== expected.length || !timingSafeEqual(received, expected)) return null;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (
+      record.v !== 1 ||
+      typeof record.l !== "string" ||
+      !(LANGUAGES as readonly string[]).includes(record.l) ||
+      typeof record.t !== "string" ||
+      record.t === "" ||
+      record.t.length > MAX_VOICE_TEXT_LENGTH ||
+      typeof record.e !== "number" ||
+      !Number.isInteger(record.e) ||
+      record.e < Math.floor(nowMs / 1000)
+    ) {
+      return null;
+    }
+    return { language: record.l as Language, text: record.t };
+  } catch {
+    return null;
+  }
+}
+
+export function buildVoiceTwimlCallbackUrl(publicBaseUrl: string, token: string): string {
+  return `${publicBaseUrl.replace(/\/+$/, "")}${VOICE_TWIML_PATH}?token=${encodeURIComponent(token)}`;
+}
+
 export class TwilioVoiceCaller implements VoiceCaller {
   readonly #config: Required<TwilioVoiceCallerConfig>;
 
@@ -93,6 +178,8 @@ export class TwilioVoiceCaller implements VoiceCaller {
       accountSid: config.accountSid,
       authToken: config.authToken,
       fromNumber: config.fromNumber,
+      publicBaseUrl: config.publicBaseUrl.replace(/\/+$/, ""),
+      signingSecret: config.signingSecret,
       apiBaseUrl: (config.apiBaseUrl ?? DEFAULT_TWILIO_BASE_URL).replace(/\/+$/, ""),
       timeoutMs: config.timeoutMs ?? DEFAULT_TWILIO_TIMEOUT_MS,
     };
@@ -100,10 +187,13 @@ export class TwilioVoiceCaller implements VoiceCaller {
 
   async call(input: VoiceCallInput): Promise<VoiceCallResult> {
     const url = `${this.#config.apiBaseUrl}/2010-04-01/Accounts/${encodeURIComponent(this.#config.accountSid)}/Calls.json`;
+    const token = createVoiceTwimlToken(input, this.#config.signingSecret);
+    // Twilio trial accounts reject inline Twiml. A pre-signed callback URL keeps
+    // the spoken text off Twilio request parameters and still works on trial.
     const body = new URLSearchParams({
       To: input.to,
       From: this.#config.fromNumber,
-      Twiml: buildVoiceTwiml(input.language, input.text),
+      Url: buildVoiceTwimlCallbackUrl(this.#config.publicBaseUrl, token),
     }).toString();
     const authorization = Buffer.from(
       `${this.#config.accountSid}:${this.#config.authToken}`,
@@ -163,14 +253,32 @@ export function buildVoiceCaller(
     | "twilioAccountSid"
     | "twilioAuthToken"
     | "twilioFromNumber"
+    | "publicBaseUrl"
+    | "appSecret"
   >,
 ): VoiceCaller | null {
   if (!config.voiceCallsEnabled) return null;
   const accountSid = config.twilioAccountSid.trim();
   const authToken = config.twilioAuthToken.trim();
   const fromNumber = config.twilioFromNumber.trim();
-  if (accountSid === "" || authToken === "" || fromNumber === "") return null;
-  return new TwilioVoiceCaller({ accountSid, authToken, fromNumber });
+  const publicBaseUrl = config.publicBaseUrl.trim();
+  const signingSecret = config.appSecret.trim();
+  if (
+    accountSid === "" ||
+    authToken === "" ||
+    fromNumber === "" ||
+    !/^https:\/\//.test(publicBaseUrl) ||
+    signingSecret === ""
+  ) {
+    return null;
+  }
+  return new TwilioVoiceCaller({
+    accountSid,
+    authToken,
+    fromNumber,
+    publicBaseUrl,
+    signingSecret,
+  });
 }
 
 function istParts(now: Date): {

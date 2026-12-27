@@ -1,12 +1,21 @@
 import type {
   Language,
   NdrEvent,
+  PaymentConfirmationSource,
+  PaymentState,
   PendingAction,
   PendingData,
+  Shipment,
   ShipmentNextAttempt,
   WritePayload,
 } from "../shared/domain.js";
-import { emptyPendingData, isTerminalOutcome } from "../shared/domain.js";
+import {
+  emptyPendingData,
+  isCodPayment,
+  isExactPrepaidPayment,
+  isTerminalOutcome,
+  normalizePaymentState,
+} from "../shared/domain.js";
 import type { AppConfig } from "./config.js";
 import { decryptSecret, encryptSecret, randomToken } from "./crypto.js";
 import { NotFoundError, ValidationError } from "./errors.js";
@@ -62,8 +71,10 @@ import {
   renderOptoutConfirmed,
   renderPendingVerification,
   renderPincodeUnavailable,
+  renderPrepaidConfirmed,
   renderPrepaidFailed,
-  renderPrepaidSuccess,
+  renderPrepaidIneligible,
+  renderPrepaidPending,
   renderRedirect,
   renderReminder,
   renderRetryConflict,
@@ -102,6 +113,48 @@ export interface WriteRecoverySummary {
   readonly conflicts: number;
   readonly failed: number;
   readonly skipped: number;
+}
+
+export interface PaymentRecoverySummary {
+  readonly checked: number;
+  readonly confirmed: number;
+  readonly pending: number;
+  readonly failed: number;
+}
+
+type PaymentCheck =
+  | {
+      readonly ok: true;
+      readonly state: PaymentState;
+      readonly paymentLink: string | null;
+      readonly response: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly errorName: string;
+    };
+
+function confirmationSourceFor(
+  verifiedBy: Extract<WriteResult, { readonly kind: "success" }>["verifiedBy"],
+): PaymentConfirmationSource {
+  if (verifiedBy === "response") return "tms_write_response";
+  if (verifiedBy === "idempotent-replay") return "idempotent_replay";
+  return "tms_get_reconciliation";
+}
+
+function safePaymentLink(value: string | undefined): string | null {
+  if (value === undefined || value.trim() === "") return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? value : null;
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
+}
+
+function storedPaymentState(conversation: ConversationRecord): PaymentState {
+  return conversation.paymentState ?? normalizePaymentState(conversation.paymentMode);
 }
 
 export interface ProcessOutcome {
@@ -433,6 +486,13 @@ export class ConversationService {
       ndrReason: ndr.reason_code,
       ndrAttemptedAt: new Date(ndr.attempted_at),
       paymentMode: ndr.payment_mode,
+      paymentState: normalizePaymentState(ndr.payment_mode),
+      paymentLink: null,
+      paymentLinkSentAt: null,
+      paymentConfirmedAt: null,
+      paymentConfirmationSource: null,
+      paymentLastCheckedAt: null,
+      paymentNextCheckAt: null,
       codAmount: ndr.cod_amount,
       addressLine1: ndr.address.line1,
       addressCity: ndr.address.city,
@@ -596,6 +656,9 @@ export class ConversationService {
         if (result.kind === "success") {
           await this.#applyRecoveredWrite(intent, result, now);
           confirmed += 1;
+        } else if (result.kind === "payment_pending") {
+          await this.#applyRecoveredPaymentPending(intent, result, now);
+          pending += 1;
         } else if (result.kind === "conflict") {
           await this.#recordRecoveredConflict(intent, result);
           conflicts += 1;
@@ -613,6 +676,128 @@ export class ConversationService {
     }
 
     return { checked: due.length, confirmed, pending, conflicts, failed, skipped };
+  }
+
+  async reconcileDuePaymentRechecks(
+    now = new Date(),
+    limit = 50,
+  ): Promise<PaymentRecoverySummary> {
+    const due = await this.#store.listDuePaymentRecheckIds(now, limit);
+    let confirmed = 0;
+    let pending = 0;
+    let failed = 0;
+
+    for (const id of due) {
+      try {
+        await this.#withLock(id, async () => {
+          const conversation = await this.#store.getConversation(id);
+          if (conversation === null || conversation.status !== "payment_pending") return;
+          const check = await this.#checkPayment(conversation);
+          if (!check.ok) {
+            const code = "PAYMENT_RECONCILE_UNAVAILABLE";
+            await this.#failPendingPrepaidIntents(
+              id,
+              code,
+              "Could not verify payment status during scheduled payment recheck",
+            );
+            await this.#finish(
+              conversation,
+              { status: "needs_ops", needsOps: true, pending: null, paymentLastCheckedAt: now },
+              null,
+              "payment_recheck_failed",
+              now,
+              [
+                {
+                  eventType: "payment_recheck_failed",
+                  detail: { error_name: check.errorName, code },
+                },
+              ],
+              conversation.language,
+            );
+            failed += 1;
+            return;
+          }
+          if (check.state === "prepaid") {
+            await this.#store.updateConversation(id, {
+              ...this.#confirmedPaymentPatch(
+                conversation,
+                now,
+                "tms_get_reconciliation",
+                check.paymentLink,
+              ),
+              lastMessageAt: now,
+            });
+            await this.#store.addMessage(
+              id,
+              "agent",
+              renderPrepaidConfirmed(conversation.language),
+              "payment_confirmed",
+            );
+            await this.#store.addCost(
+              id,
+              "outbound_message",
+              this.#config.outboundMessageCostInr,
+              "payment_confirmed",
+            );
+            await this.#confirmPendingPrepaidIntents(id, now, check.response);
+            await this.#store.addTimeline(id, "payment_confirmed", {
+              state: check.state,
+              source: "tms_get_reconciliation",
+            });
+            await this.#store.addTimeline(id, "write_confirmed", {
+              action: "prepaid",
+              verified_by: "reconcile",
+              background: true,
+            });
+            confirmed += 1;
+            return;
+          }
+          if (check.state === "prepaid_pending") {
+            await this.#store.updateConversation(
+              id,
+              this.#pendingPaymentPatch(conversation, now, check.state, check.paymentLink, false),
+            );
+            await this.#store.addTimeline(id, "payment_recheck", {
+              state: check.state,
+              next_check_at: new Date(now.getTime() + this.#config.paymentRecheckDelayMs).toISOString(),
+            });
+            pending += 1;
+            return;
+          }
+          const code =
+            check.state === "cod" ? "PAYMENT_NOT_CONFIRMED" : "PAYMENT_MODE_NOT_COD";
+          await this.#failPendingPrepaidIntents(
+            id,
+            code,
+            check.state === "cod"
+              ? "Shipment remains COD; payment was not confirmed"
+              : "Shipment payment mode is not eligible for prepaid confirmation",
+          );
+          await this.#finish(
+            conversation,
+            {
+              status: "needs_ops",
+              needsOps: true,
+              pending: null,
+              paymentState: check.state,
+              paymentLastCheckedAt: now,
+            },
+            null,
+            "payment_recheck_failed",
+            now,
+            [{ eventType: "payment_recheck_failed", detail: { state: check.state, code } }],
+            conversation.language,
+          );
+          failed += 1;
+        });
+      } catch (error) {
+        failed += 1;
+        const name = error instanceof Error ? error.name : "UnknownError";
+        process.stderr.write(`Payment recheck failed for ${id}: ${name}\n`);
+      }
+    }
+
+    return { checked: due.length, confirmed, pending, failed };
   }
 
   async #applyRecoveredWrite(
@@ -649,13 +834,71 @@ export class ConversationService {
         needsOps: false,
         reminderDueAt: null,
         handoffDueAt: null,
+        ...(intent.action === "prepaid"
+          ? {
+              paymentState: "prepaid",
+              paymentConfirmedAt: now,
+              paymentConfirmationSource: confirmationSourceFor(result.verifiedBy),
+              paymentLastCheckedAt: now,
+              paymentNextCheckAt: null,
+              ...(result.paymentLink === null ? {} : { paymentLink: result.paymentLink }),
+            }
+          : {}),
       });
+      if (intent.action === "prepaid") {
+        await this.#store.addTimeline(intent.conversationId, "payment_confirmed", {
+          state: "prepaid",
+          source: confirmationSourceFor(result.verifiedBy),
+          background: true,
+        });
+      }
       await this.#store.addTimeline(intent.conversationId, "write_confirmed", {
         action: intent.action,
         verified_by: result.verifiedBy,
         background: true,
       });
       return true;
+    });
+  }
+
+  async #applyRecoveredPaymentPending(
+    intent: WriteIntentRecord,
+    result: Extract<WriteResult, { readonly kind: "payment_pending" }>,
+    now: Date,
+  ): Promise<void> {
+    await this.#withLock(intent.conversationId, async () => {
+      const current = await this.#store.getConversation(intent.conversationId);
+      if (current === null || isTerminalOutcome(current.status)) return;
+      if (
+        current.status === "payment_pending" &&
+        (result.paymentLink === null || current.paymentLinkSentAt !== null)
+      ) {
+        return;
+      }
+      const reply = renderPrepaidPending(current.language, result.paymentLink);
+      await this.#store.updateConversation(intent.conversationId, {
+        ...this.#pendingPaymentPatch(
+          current,
+          now,
+          "prepaid_pending",
+          result.paymentLink,
+          true,
+        ),
+        lastMessageAt: now,
+      });
+      await this.#store.addMessage(intent.conversationId, "agent", reply, "payment_pending");
+      await this.#store.addCost(
+        intent.conversationId,
+        "outbound_message",
+        this.#config.outboundMessageCostInr,
+        "payment_pending",
+      );
+      await this.#store.addTimeline(intent.conversationId, "payment_pending", {
+        action: "prepaid",
+        verified_by: result.verifiedBy,
+        payment_link_present: result.paymentLink !== null,
+        background: true,
+      });
     });
   }
 
@@ -854,6 +1097,213 @@ export class ConversationService {
     return decryptSecret(conversation.tmsKeyEnc, this.#config.appSecret);
   }
 
+  #isStoredCodEligible(conversation: ConversationRecord): boolean {
+    return isCodPayment(storedPaymentState(conversation));
+  }
+
+  async #checkPayment(conversation: ConversationRecord): Promise<PaymentCheck> {
+    try {
+      const shipment: Shipment = await this.#tms.getShipment(
+        this.#apiKey(conversation),
+        conversation.awb,
+      );
+      return {
+        ok: true,
+        state: normalizePaymentState(shipment.payment_mode),
+        paymentLink: safePaymentLink(shipment.payment_link) ?? conversation.paymentLink,
+        response: {
+          awb: shipment.awb,
+          status: shipment.status,
+          ...(shipment.payment_mode === undefined ? {} : { payment_mode: shipment.payment_mode }),
+          ...(shipment.payment_link === undefined ? {} : { payment_link: shipment.payment_link }),
+          ...(shipment.opted_out === undefined ? {} : { opted_out: shipment.opted_out }),
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      };
+    }
+  }
+
+  async #confirmPendingPrepaidIntents(
+    conversationId: string,
+    now: Date,
+    response: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    const intents = await this.#store.listWriteIntents(conversationId);
+    for (const intent of intents) {
+      if (intent.action !== "prepaid" || intent.state !== "payment_pending") continue;
+      await this.#store.updateWriteIntent(intent.id, {
+        state: "confirmed",
+        errorCode: null,
+        errorMessage: null,
+        response,
+        nextRetryAt: null,
+        confirmedAt: now,
+      });
+    }
+  }
+
+  async #failPendingPrepaidIntents(
+    conversationId: string,
+    errorCode: string,
+    errorMessage: string,
+  ): Promise<void> {
+    const intents = await this.#store.listWriteIntents(conversationId);
+    for (const intent of intents) {
+      if (intent.action !== "prepaid" || intent.state !== "payment_pending") continue;
+      await this.#store.updateWriteIntent(intent.id, {
+        state: "failed",
+        errorCode,
+        errorMessage,
+        nextRetryAt: null,
+      });
+    }
+  }
+
+  #confirmedPaymentPatch(
+    conversation: ConversationRecord,
+    now: Date,
+    source: PaymentConfirmationSource,
+    paymentLink: string | null,
+  ): ConversationPatch {
+    return {
+      status: "rescued",
+      outcomeAction: "prepaid",
+      outcomeVerifiedAt: now,
+      pending: null,
+      needsOps: false,
+      paymentState: "prepaid",
+      paymentConfirmedAt: now,
+      paymentConfirmationSource: source,
+      paymentLastCheckedAt: now,
+      paymentNextCheckAt: null,
+      ...(paymentLink === null ? {} : { paymentLink }),
+      reminderDueAt: null,
+      handoffDueAt: null,
+    };
+  }
+
+  #pendingPaymentPatch(
+    conversation: ConversationRecord,
+    now: Date,
+    state: PaymentState,
+    paymentLink: string | null,
+    markLinkSent: boolean,
+  ): ConversationPatch {
+    const nextCheckAt = new Date(now.getTime() + this.#config.paymentRecheckDelayMs);
+    const resolvedLink = paymentLink ?? conversation.paymentLink;
+    return {
+      status: "payment_pending",
+      pending: null,
+      needsOps: false,
+      paymentState: state,
+      paymentLink: resolvedLink,
+      paymentLinkSentAt:
+        markLinkSent && resolvedLink !== null
+          ? (conversation.paymentLinkSentAt ?? now)
+          : conversation.paymentLinkSentAt,
+      paymentLastCheckedAt: now,
+      paymentNextCheckAt: nextCheckAt,
+      reminderDueAt: null,
+      handoffDueAt: null,
+    };
+  }
+
+  async #recheckPaymentFromMessage(
+    conversation: ConversationRecord,
+    language: Language,
+    now: Date,
+    llmEvent: TimelineEventInput | null,
+    intentEvent: TimelineEventInput,
+  ): Promise<ProcessOutcome> {
+    const check = await this.#checkPayment(conversation);
+    const baseEvents: TimelineEventInput[] = [
+      ...(llmEvent !== null ? [llmEvent] : []),
+      intentEvent,
+    ];
+    if (!check.ok) {
+      const code = "PAYMENT_RECONCILE_UNAVAILABLE";
+      await this.#failPendingPrepaidIntents(
+        conversation.id,
+        code,
+        "Could not verify payment status during customer-requested payment recheck",
+      );
+      return this.#finish(
+        conversation,
+        {
+          status: "needs_ops",
+          needsOps: true,
+          pending: null,
+          paymentLastCheckedAt: now,
+        },
+        renderPrepaidFailed(language),
+        "write_failed",
+        now,
+        [
+          ...baseEvents,
+          { eventType: "payment_recheck_failed", detail: { error_name: check.errorName, code } },
+        ],
+        language,
+      );
+    }
+    if (check.state === "prepaid") {
+      const outcome = await this.#finish(
+        conversation,
+        this.#confirmedPaymentPatch(conversation, now, "tms_get_reconciliation", check.paymentLink),
+        renderPrepaidConfirmed(language),
+        "payment_confirmed",
+        now,
+        [
+          ...baseEvents,
+          { eventType: "payment_confirmed", detail: { state: check.state, source: "tms_get_reconciliation" } },
+        ],
+        language,
+      );
+      await this.#confirmPendingPrepaidIntents(conversation.id, now, check.response);
+      return outcome;
+    }
+    if (check.state === "prepaid_pending") {
+      return this.#finish(
+        conversation,
+        this.#pendingPaymentPatch(conversation, now, check.state, check.paymentLink, true),
+        renderPrepaidPending(language, check.paymentLink),
+        "payment_pending",
+        now,
+        [...baseEvents, { eventType: "payment_recheck", detail: { state: check.state } }],
+        language,
+      );
+    }
+    const code = check.state === "cod" ? "PAYMENT_NOT_CONFIRMED" : "PAYMENT_MODE_NOT_COD";
+    await this.#failPendingPrepaidIntents(
+      conversation.id,
+      code,
+      check.state === "cod"
+        ? "Shipment remains COD; payment was not confirmed"
+        : "Shipment payment mode is not eligible for prepaid confirmation",
+    );
+    return this.#finish(
+      conversation,
+      {
+        status: "needs_ops",
+        needsOps: true,
+        pending: null,
+        paymentState: check.state,
+        paymentLastCheckedAt: now,
+      },
+      renderPrepaidFailed(language),
+      "write_failed",
+      now,
+      [
+        ...baseEvents,
+        { eventType: "payment_recheck_failed", detail: { state: check.state, code } },
+      ],
+      language,
+    );
+  }
+
   async #receiveLocked(conversationId: string, text: string): Promise<ProcessOutcome> {
     let conversation = await this.#store.getConversation(conversationId);
     if (conversation === null) throw new NotFoundError("Conversation not found");
@@ -950,10 +1400,16 @@ export class ConversationService {
     }
 
     if (classification.kind === "abuse") {
+      await this.#failPendingPrepaidIntents(
+        conversation.id,
+        "CONVERSATION_CLOSED",
+        "Prepaid confirmation stopped because the conversation was closed for abuse",
+      );
       const patch: ConversationPatch = {
-        status: conversation.status === "open" || conversation.status === "needs_ops" ? "closed" : conversation.status,
+        status: isTerminalOutcome(conversation.status) ? conversation.status : "closed",
         pending: null,
         needsOps: false,
+        paymentNextCheckAt: null,
       };
       return this.#finish(
         conversation,
@@ -967,6 +1423,16 @@ export class ConversationService {
           { eventType: "abuse_closure", detail: null },
         ],
         language,
+      );
+    }
+
+    if (conversation.status === "payment_pending") {
+      return this.#recheckPaymentFromMessage(
+        conversation,
+        language,
+        now,
+        llmEvent,
+        intentEvent,
       );
     }
 
@@ -1026,6 +1492,13 @@ export class ConversationService {
     if (alreadyNeedsOps) {
       events.push({ eventType: "customer_waiting_for_ops", detail: null });
     }
+    if (conversation.status === "payment_pending") {
+      await this.#failPendingPrepaidIntents(
+        conversation.id,
+        "PAYMENT_RECONCILE_UNAVAILABLE",
+        "Payment confirmation could not continue because the assistant was unavailable",
+      );
+    }
     return this.#finish(
       conversation,
       { status: "needs_ops", needsOps: true },
@@ -1055,6 +1528,11 @@ export class ConversationService {
     if (finalStatus === "needs_ops" || isTerminalOutcome(finalStatus)) {
       extra.reminderDueAt = null;
       extra.handoffDueAt = null;
+      extra.paymentNextCheckAt = null;
+    } else if (finalStatus === "payment_pending") {
+      extra.reminderDueAt = null;
+      extra.handoffDueAt = null;
+      if (reply !== null) extra.lastMessageAt = now;
     } else if (reply !== null) {
       extra.lastMessageAt = now;
       if (finalReminderSentAt === null) {
@@ -1103,6 +1581,11 @@ export class ConversationService {
       payload: {},
     });
     const verified = result.kind === "success";
+    await this.#failPendingPrepaidIntents(
+      conversation.id,
+      "CONVERSATION_TERMINAL",
+      "Prepaid confirmation stopped because the customer opted out",
+    );
     const code =
       result.kind === "success"
         ? "CONFIRMED"
@@ -1246,6 +1729,19 @@ export class ConversationService {
       case "prepaid": {
         if (!isAllowed(brand, "prepaid")) {
           return this.#simpleFlow(renderNotAllowed(language), "not_allowed");
+        }
+        if (!this.#isStoredCodEligible(conversation)) {
+          return {
+            patch: { pending: null, status: "open", needsOps: false },
+            reply: renderPrepaidIneligible(language),
+            messageKind: "prepaid_ineligible",
+            events: [
+              {
+                eventType: "prepaid_offer_rejected",
+                detail: { reason: "stored_payment_not_cod" },
+              },
+            ],
+          };
         }
         const pending: PendingAction = {
           action: "prepaid",
@@ -1893,6 +2389,19 @@ export class ConversationService {
     if (!isAllowed(brand, "prepaid")) {
       return this.#simpleFlow(renderNotAllowed(language), "not_allowed");
     }
+    if (!this.#isStoredCodEligible(conversation)) {
+      return {
+        patch: { pending: null, status: "open", needsOps: false },
+        reply: renderPrepaidIneligible(language),
+        messageKind: "prepaid_ineligible",
+        events: [
+          {
+            eventType: "prepaid_execution_rejected",
+            detail: { reason: "stored_payment_not_cod" },
+          },
+        ],
+      };
+    }
     const result = await this.#writeback.execute({
       conversationId: conversation.id,
       awb: conversation.awb,
@@ -1903,13 +2412,14 @@ export class ConversationService {
     if (result.kind === "success") {
       return {
         patch: {
-          pending: null,
-          status: "rescued",
-          outcomeAction: "prepaid",
-          outcomeVerifiedAt: now,
-          needsOps: false,
+          ...this.#confirmedPaymentPatch(
+            conversation,
+            now,
+            confirmationSourceFor(result.verifiedBy),
+            result.paymentLink,
+          ),
         },
-        reply: renderPrepaidSuccess(language, result.paymentLink),
+        reply: renderPrepaidConfirmed(language),
         messageKind: "write_success",
         events: [
           {
@@ -1920,10 +2430,53 @@ export class ConversationService {
               payment_link_present: result.paymentLink !== null,
             },
           },
+          {
+            eventType: "payment_confirmed",
+            detail: {
+              state: "prepaid",
+              source: confirmationSourceFor(result.verifiedBy),
+            },
+          },
+        ],
+      };
+    }
+    if (result.kind === "payment_pending") {
+      return {
+        patch: this.#pendingPaymentPatch(
+          conversation,
+          now,
+          result.paymentState,
+          result.paymentLink,
+          true,
+        ),
+        reply: renderPrepaidPending(language, result.paymentLink),
+        messageKind: "payment_pending",
+        events: [
+          {
+            eventType: "payment_pending",
+            detail: {
+              action: "prepaid",
+              verified_by: result.verifiedBy,
+              payment_link_present: result.paymentLink !== null,
+            },
+          },
         ],
       };
     }
     if (result.kind === "failed") {
+      if (result.code === "PAYMENT_MODE_NOT_COD") {
+        return {
+          patch: { pending: null, status: "open", needsOps: false },
+          reply: renderPrepaidIneligible(language),
+          messageKind: "prepaid_ineligible",
+          events: [
+            {
+              eventType: "prepaid_execution_rejected",
+              detail: { reason: "tms_payment_not_cod", code: result.code },
+            },
+          ],
+        };
+      }
       return {
         patch: { pending: null, status: "open", needsOps: false },
         reply: renderPrepaidFailed(language),

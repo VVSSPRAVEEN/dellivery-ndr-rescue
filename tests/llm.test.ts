@@ -654,6 +654,8 @@ function makeConversationHarness(options: HarnessOptions) {
     addCost: vi.fn(async (_id: string, kind: string, amountInr: number, detail: string | null = null) => {
       costs.push({ kind, amountInr, detail });
     }),
+    listWriteIntents: vi.fn(async () => []),
+    updateWriteIntent: vi.fn(async () => null),
   } as unknown as Store;
   const outcome: WriteResult = options.outcome ?? {
     kind: "success",

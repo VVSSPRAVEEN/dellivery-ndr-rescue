@@ -62,6 +62,12 @@ export function RescueFlowMap({ metrics }: { readonly metrics: Metrics }) {
   ];
   const queues: readonly FlowQueue[] = [
     { key: "active", label: "In progress", count: metrics.active, note: "Contacted, still open" },
+    {
+      key: "payment_pending",
+      label: "Payment pending",
+      count: metrics.paymentPending,
+      note: "Awaiting confirmed payment",
+    },
     { key: "needs_ops", label: "Needs ops", count: metrics.awaitingOps, note: "Waiting for a human" },
     { key: "takeover", label: "Takeover", count: metrics.takeover, note: "Human has control" },
     { key: "reminders", label: "Reminders", count: metrics.reminders, note: "Follow-up sent" },

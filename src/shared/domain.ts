@@ -15,6 +15,7 @@ export type Tone = (typeof TONES)[number];
 
 export const CONVERSATION_STATUSES = [
   "open",
+  "payment_pending",
   "needs_ops",
   "rescued",
   "rto",
@@ -22,6 +23,46 @@ export const CONVERSATION_STATUSES = [
   "closed",
 ] as const;
 export type ConversationStatus = (typeof CONVERSATION_STATUSES)[number];
+
+export const PAYMENT_STATES = ["cod", "prepaid", "prepaid_pending", "unknown"] as const;
+export type PaymentState = (typeof PAYMENT_STATES)[number];
+
+export const PAYMENT_CONFIRMATION_SOURCES = [
+  "tms_write_response",
+  "tms_get_reconciliation",
+  "idempotent_replay",
+] as const;
+export type PaymentConfirmationSource = (typeof PAYMENT_CONFIRMATION_SOURCES)[number];
+
+/**
+ * Normalizes a raw TMS payment mode and classifies it fail-closed.
+ * Only the exact states COD, PREPAID, and PREPAID_PENDING are recognized after
+ * trimming, uppercasing, and converting whitespace/hyphens to underscores.
+ * Anything else (including prefix variants such as PREPAID_PENDING or
+ * PREPAID_EXTRA for the exact PREPAID state) is unknown and cannot rescue.
+ */
+export function normalizePaymentState(raw: string | null | undefined): PaymentState {
+  if (raw === null || raw === undefined) return "unknown";
+  const normalized = raw.trim().toUpperCase().replace(/[\s-]+/g, "_");
+  switch (normalized) {
+    case "COD":
+      return "cod";
+    case "PREPAID":
+      return "prepaid";
+    case "PREPAID_PENDING":
+      return "prepaid_pending";
+    default:
+      return "unknown";
+  }
+}
+
+export function isExactPrepaidPayment(raw: string | null | undefined): boolean {
+  return normalizePaymentState(raw) === "prepaid";
+}
+
+export function isCodPayment(raw: string | null | undefined): boolean {
+  return normalizePaymentState(raw) === "cod";
+}
 
 export const REASON_CODES = [
   "CUSTOMER_NOT_REACHABLE",

@@ -46,7 +46,7 @@ The pilot replaces that reactive process with a rescue agent that contacts every
 ## Out of scope
 
 - Replacing the courier's routing or dispatch system, collecting payments, or issuing refunds.
-- Building a native WhatsApp Business integration for the pilot; the product uses a tokenised chat surface that mirrors the conversation flow.
+- Building a full Meta WhatsApp Business Platform integration for the pilot; the primary product surface is tokenized web chat, with an optional Twilio WhatsApp webhook/reply adapter for a provisioned sender.
 - Changing TMS slot rules, pincode serviceability data, or brand policy outside the configured actions.
 
 ## Risks and assumptions

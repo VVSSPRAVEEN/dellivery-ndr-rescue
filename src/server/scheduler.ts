@@ -4,6 +4,10 @@ import type { Store } from "./store.js";
 export interface SchedulerRunResult {
   readonly remindersSent: number;
   readonly handoffsEscalated: number;
+  readonly paymentRechecksChecked: number;
+  readonly paymentRechecksConfirmed: number;
+  readonly paymentRechecksPending: number;
+  readonly paymentRechecksFailed: number;
   readonly writeIntentsChecked: number;
   readonly writeIntentsConfirmed: number;
   readonly writeIntentsPending: number;
@@ -14,6 +18,10 @@ export interface SchedulerRunResult {
 const EMPTY_RESULT: SchedulerRunResult = {
   remindersSent: 0,
   handoffsEscalated: 0,
+  paymentRechecksChecked: 0,
+  paymentRechecksConfirmed: 0,
+  paymentRechecksPending: 0,
+  paymentRechecksFailed: 0,
   writeIntentsChecked: 0,
   writeIntentsConfirmed: 0,
   writeIntentsPending: 0,
@@ -57,6 +65,10 @@ export class Scheduler {
     this.#running = true;
     let remindersSent = 0;
     let handoffsEscalated = 0;
+    let paymentRechecksChecked = 0;
+    let paymentRechecksConfirmed = 0;
+    let paymentRechecksPending = 0;
+    let paymentRechecksFailed = 0;
     let writeIntentsChecked = 0;
     let writeIntentsConfirmed = 0;
     let writeIntentsPending = 0;
@@ -82,6 +94,16 @@ export class Scheduler {
         }
       }
       try {
+        const paymentRecovery = await this.#conversations.reconcileDuePaymentRechecks(now);
+        paymentRechecksChecked = paymentRecovery.checked;
+        paymentRechecksConfirmed = paymentRecovery.confirmed;
+        paymentRechecksPending = paymentRecovery.pending;
+        paymentRechecksFailed = paymentRecovery.failed;
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "UnknownError";
+        process.stderr.write(`Payment recheck recovery failed: ${name}\n`);
+      }
+      try {
         const recovery = await this.#conversations.reconcileDueWriteIntents(now);
         writeIntentsChecked = recovery.checked;
         writeIntentsConfirmed = recovery.confirmed;
@@ -98,6 +120,10 @@ export class Scheduler {
     return {
       remindersSent,
       handoffsEscalated,
+      paymentRechecksChecked,
+      paymentRechecksConfirmed,
+      paymentRechecksPending,
+      paymentRechecksFailed,
       writeIntentsChecked,
       writeIntentsConfirmed,
       writeIntentsPending,

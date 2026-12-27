@@ -173,6 +173,34 @@ const BODY = {
     hi: "ऑर्डर को प्रीपेड में नहीं बदला जा सका। कृपया थोड़ी देर बाद प्रयास करें या हमारी ऑप्स टीम से संपर्क करें।",
     ta: "ஆர்டரை ப்ரீபெய்டாக மாற்ற முடியவில்லை. சிறிது நேரம் கழித்து முயற்சிக்கவும் அல்லது எங்கள் ஆப்ஸ் குழுவைத் தொடர்பு கொள்ளவும்.",
   },
+  prepaidIneligible: {
+    en: "I cannot switch this order to prepaid because this option is available only for orders whose payment mode is still cash on delivery (COD). I can help with a new delivery slot, an address update, or a return.",
+    hinglish: "Main is order ko prepaid par switch nahi kar sakta kyunki yeh option sirf un orders ke liye hai jinka payment mode abhi bhi cash on delivery (COD) hai. Main naya delivery slot, address update ya return mein madad kar sakta hoon.",
+    hi: "मैं इस ऑर्डर को प्रीपेड में नहीं बदल सकता क्योंकि यह विकल्प केवल उन्हीं ऑर्डर के लिए है जिनका भुगतान तरीका अभी भी कैश ऑन डिलीवरी (COD) है। मैं नया डिलीवरी स्लॉट, पता अपडेट या वापसी में मदद कर सकता हूँ।",
+    ta: "இந்த ஆர்டரை ப்ரீபெய்டாக மாற்ற முடியாது, ஏனெனில் இந்த வசதி இன்னும் பணம் டெலிவரியில் (COD) உள்ள ஆர்டர்களுக்கு மட்டுமே. புதிய டெலிவரி நேரம், முகவரி புதுப்பிப்பு அல்லது திருப்பி அனுப்புவதில் உதவ முடியும்.",
+  },
+  prepaidPendingLink: {
+    en: (link: string) =>
+      `The prepaid switch has been submitted, but payment is not confirmed yet. Complete the payment here: ${link}. I will verify the payment status before marking it successful.`,
+    hinglish: (link: string) =>
+      `Prepaid switch submit ho gaya hai, lekin payment abhi confirm nahi hua hai. Payment yahan kijiye: ${link}. Main safal mark karne se pehle payment status verify karunga.`,
+    hi: (link: string) =>
+      `प्रीपेड बदलाव जमा हो गया है, लेकिन भुगतान अभी कन्फर्म नहीं हुआ है। भुगतान यहाँ कीजिए: ${link}. सफल चिह्नित करने से पहले मैं भुगतान की स्थिति जाँचूँगा।`,
+    ta: (link: string) =>
+      `ப்ரீபெய்ட் மாற்றம் சமர்ப்பிக்கப்பட்டது, ஆனால் பணம் இன்னும் உறுதியாகவில்லை. இங்கே பணம் செலுத்தவும்: ${link}. வெற்றி எனக் குறிப்பதற்கு முன் பண நிலையைச் சரிபார்ப்பேன்.`,
+  },
+  prepaidPendingNoLink: {
+    en: "The prepaid switch has been submitted, but payment is not confirmed yet. I will verify the payment status before marking it successful.",
+    hinglish: "Prepaid switch submit ho gaya hai, lekin payment abhi confirm nahi hua hai. Main safal mark karne se pehle payment status verify karunga.",
+    hi: "प्रीपेड बदलाव जमा हो गया है, लेकिन भुगतान अभी कन्फर्म नहीं हुआ है। सफल चिह्नित करने से पहले मैं भुगतान की स्थिति जाँचूँगा।",
+    ta: "ப்ரீபெய்ட் மாற்றம் சமர்ப்பிக்கப்பட்டது, ஆனால் பணம் இன்னும் உறுதியாகவில்லை. வெற்றி எனக் குறிப்பதற்கு முன் பண நிலையைச் சரிபார்ப்பேன்.",
+  },
+  prepaidConfirmed: {
+    en: "Payment is confirmed. Your order is now marked as prepaid.",
+    hinglish: "Payment confirm ho gaya hai. Aapka order ab prepaid mark ho gaya hai.",
+    hi: "भुगतान कन्फर्म हो गया है। आपका ऑर्डर अब प्रीपेड चिह्नित है।",
+    ta: "பணம் உறுதியாகிவிட்டது. உங்கள் ஆர்டர் இப்போது ப்ரீபெய்டாகக் குறிக்கப்பட்டுள்ளது.",
+  },
   confirmRto: {
     en: "Please confirm: do you want to return this order to the sender? Reply yes or no.",
     hinglish: "Confirm kijiye: kya aap is order ko wapas bhejna chahte hain? Haan ya nahi likhiye.",
@@ -507,6 +535,21 @@ export function renderPrepaidSuccess(language: Language, paymentLink: string | n
 
 export function renderPrepaidFailed(language: Language): string {
   return safe(pick(language, BODY.prepaidFailed));
+}
+
+export function renderPrepaidIneligible(language: Language): string {
+  return safe(pick(language, BODY.prepaidIneligible));
+}
+
+export function renderPrepaidPending(language: Language, paymentLink: string | null): string {
+  if (paymentLink === null || paymentLink.trim() === "") {
+    return safe(pick(language, BODY.prepaidPendingNoLink));
+  }
+  return safe(pick(language, BODY.prepaidPendingLink)(paymentLink));
+}
+
+export function renderPrepaidConfirmed(language: Language): string {
+  return safe(pick(language, BODY.prepaidConfirmed));
 }
 
 export function renderConfirmRto(language: Language): string {

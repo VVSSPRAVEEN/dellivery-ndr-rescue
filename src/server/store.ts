@@ -5,6 +5,8 @@ import type {
   BrandConfig,
   ConversationStatus,
   Language,
+  PaymentConfirmationSource,
+  PaymentState,
   PendingAction,
   PendingData,
   Slot,
@@ -15,8 +17,10 @@ import {
   BRAND_ACTIONS,
   CONVERSATION_STATUSES,
   LANGUAGES,
+  PAYMENT_CONFIRMATION_SOURCES,
   SLOTS,
   TONES,
+  normalizePaymentState,
 } from "../shared/domain.js";
 import type { Db } from "./db.js";
 
@@ -34,6 +38,13 @@ export interface ConversationRecord {
   readonly ndrReason: string;
   readonly ndrAttemptedAt: Date | null;
   readonly paymentMode: string;
+  readonly paymentState: PaymentState;
+  readonly paymentLink: string | null;
+  readonly paymentLinkSentAt: Date | null;
+  readonly paymentConfirmedAt: Date | null;
+  readonly paymentConfirmationSource: PaymentConfirmationSource | null;
+  readonly paymentLastCheckedAt: Date | null;
+  readonly paymentNextCheckAt: Date | null;
   readonly codAmount: number;
   readonly addressLine1: string;
   readonly addressCity: string;
@@ -89,6 +100,7 @@ export interface WriteIntentRecord {
   readonly state:
     | "pending"
     | "in_progress"
+    | "payment_pending"
     | "confirmed"
     | "failed"
     | "conflict"
@@ -116,6 +128,13 @@ export interface ConversationInsert {
   readonly ndrReason: string;
   readonly ndrAttemptedAt: Date | null;
   readonly paymentMode: string;
+  readonly paymentState: PaymentState;
+  readonly paymentLink: string | null;
+  readonly paymentLinkSentAt: Date | null;
+  readonly paymentConfirmedAt: Date | null;
+  readonly paymentConfirmationSource: PaymentConfirmationSource | null;
+  readonly paymentLastCheckedAt: Date | null;
+  readonly paymentNextCheckAt: Date | null;
   readonly codAmount: number;
   readonly addressLine1: string;
   readonly addressCity: string;
@@ -129,6 +148,13 @@ export interface CreateConversationOutcome {
 
 export interface ConversationPatch {
   readonly language?: Language;
+  readonly paymentState?: PaymentState;
+  readonly paymentLink?: string | null;
+  readonly paymentLinkSentAt?: Date | null;
+  readonly paymentConfirmedAt?: Date | null;
+  readonly paymentConfirmationSource?: PaymentConfirmationSource | null;
+  readonly paymentLastCheckedAt?: Date | null;
+  readonly paymentNextCheckAt?: Date | null;
   readonly status?: ConversationStatus;
   readonly outcomeAction?: Action | null;
   readonly pending?: PendingAction | null;
@@ -233,6 +259,13 @@ interface ConversationDbRow {
   readonly ndr_reason: string;
   readonly ndr_attempted_at: Date | null;
   readonly payment_mode: string | null;
+  readonly payment_state: string | null;
+  readonly payment_link: string | null;
+  readonly payment_link_sent_at: Date | null;
+  readonly payment_confirmed_at: Date | null;
+  readonly payment_confirmation_source: string | null;
+  readonly payment_last_checked_at: Date | null;
+  readonly payment_next_check_at: Date | null;
   readonly cod_amount: number;
   readonly address_line1: string;
   readonly address_city: string;
@@ -309,6 +342,7 @@ const SENDER_VALUES = ["customer", "agent", "ops", "system"] as const;
 const INTENT_STATES = [
   "pending",
   "in_progress",
+  "payment_pending",
   "confirmed",
   "failed",
   "conflict",
@@ -352,6 +386,12 @@ function parseAction(value: string | null): Action | null {
   return parsed.success ? parsed.data : null;
 }
 
+function parsePaymentConfirmationSource(value: string | null): PaymentConfirmationSource | null {
+  if (value === null) return null;
+  const parsed = z.enum(PAYMENT_CONFIRMATION_SOURCES).safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 function mapConversation(row: ConversationDbRow): ConversationRecord {
   return {
     id: row.id,
@@ -365,6 +405,13 @@ function mapConversation(row: ConversationDbRow): ConversationRecord {
     ndrReason: row.ndr_reason,
     ndrAttemptedAt: row.ndr_attempted_at,
     paymentMode: row.payment_mode ?? "COD",
+    paymentState: normalizePaymentState(row.payment_state ?? row.payment_mode),
+    paymentLink: row.payment_link,
+    paymentLinkSentAt: row.payment_link_sent_at,
+    paymentConfirmedAt: row.payment_confirmed_at,
+    paymentConfirmationSource: parsePaymentConfirmationSource(row.payment_confirmation_source),
+    paymentLastCheckedAt: row.payment_last_checked_at,
+    paymentNextCheckAt: row.payment_next_check_at,
     codAmount: Number(row.cod_amount),
     addressLine1: row.address_line1,
     addressCity: row.address_city,
@@ -483,6 +530,85 @@ export class Store {
     return row ? mapConversation(row) : null;
   }
 
+  async findActiveConversationByPhone(phoneE164: string): Promise<ConversationRecord | null> {
+    const digits = phoneE164.replace(/\D/g, "");
+    const national = digits.slice(-10);
+    if (!/^[6-9]\d{9}$/.test(national)) return null;
+    const result = await this.#pool.query<ConversationDbRow>(
+      `SELECT *
+       FROM conversations
+       WHERE status IN ('open', 'payment_pending', 'needs_ops')
+         AND RIGHT(REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g'), 10) = $1
+       ORDER BY updated_at DESC, created_at DESC
+       LIMIT 1`,
+      [national],
+    );
+    const row = result.rows[0];
+    return row ? mapConversation(row) : null;
+  }
+
+  async bindWhatsAppThread(phoneE164: string, conversationId: string): Promise<void> {
+    await this.#pool.query(
+      `INSERT INTO whatsapp_threads (phone_e164, conversation_id)
+       VALUES ($1, $2)
+       ON CONFLICT (phone_e164) DO UPDATE
+       SET conversation_id = EXCLUDED.conversation_id,
+           updated_at = NOW()`,
+      [phoneE164, conversationId],
+    );
+  }
+
+  async getWhatsAppThreadByConversation(conversationId: string): Promise<string | null> {
+    const result = await this.#pool.query<{ phone_e164: string }>(
+      `SELECT phone_e164
+       FROM whatsapp_threads
+       WHERE conversation_id = $1
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [conversationId],
+    );
+    return result.rows[0]?.phone_e164 ?? null;
+  }
+
+  async claimWhatsAppInbound(
+    messageSid: string,
+    phoneE164: string,
+    conversationId: string | null,
+  ): Promise<boolean> {
+    const result = await this.#pool.query<{ message_sid: string }>(
+      `INSERT INTO whatsapp_inbound_messages (message_sid, phone_e164, conversation_id, status)
+       VALUES ($1, $2, $3, 'processing')
+       ON CONFLICT (message_sid) DO UPDATE
+       SET phone_e164 = EXCLUDED.phone_e164,
+           conversation_id = EXCLUDED.conversation_id,
+           status = 'processing',
+           created_at = NOW(),
+           processed_at = NULL
+       WHERE whatsapp_inbound_messages.status = 'processing'
+         AND whatsapp_inbound_messages.created_at < NOW() - INTERVAL '5 minutes'
+       RETURNING message_sid`,
+      [messageSid, phoneE164, conversationId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async completeWhatsAppInbound(messageSid: string): Promise<void> {
+    await this.#pool.query(
+      `UPDATE whatsapp_inbound_messages
+       SET status = 'processed', processed_at = NOW()
+       WHERE message_sid = $1`,
+      [messageSid],
+    );
+  }
+
+  async releaseWhatsAppInbound(messageSid: string): Promise<void> {
+    await this.#pool.query(
+      `DELETE FROM whatsapp_inbound_messages
+       WHERE message_sid = $1 AND status = 'processing'`,
+      [messageSid],
+    );
+  }
+
   async listConversationAwbs(): Promise<ReadonlySet<string>> {
     const result = await this.#pool.query<{ awb: string }>("SELECT DISTINCT awb FROM conversations");
     const awbs = new Set<string>();
@@ -508,9 +634,11 @@ export class Store {
     const result = await this.#pool.query<ConversationDbRow>(
       `INSERT INTO conversations (
         id, public_token, awb, tms_key_enc, brand, customer_name, customer_phone,
-        language, ndr_reason, ndr_attempted_at, payment_mode, cod_amount,
+        language, ndr_reason, ndr_attempted_at, payment_mode, payment_state,
+        payment_link, payment_link_sent_at, payment_confirmed_at, payment_confirmation_source,
+        payment_last_checked_at, payment_next_check_at, cod_amount,
         address_line1, address_city, address_pincode
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
       RETURNING *`,
       [
         input.id,
@@ -524,6 +652,13 @@ export class Store {
         input.ndrReason,
         input.ndrAttemptedAt,
         input.paymentMode,
+        normalizePaymentState(input.paymentState),
+        input.paymentLink,
+        input.paymentLinkSentAt,
+        input.paymentConfirmedAt,
+        input.paymentConfirmationSource,
+        input.paymentLastCheckedAt,
+        input.paymentNextCheckAt,
         input.codAmount,
         input.addressLine1,
         input.addressCity,
@@ -559,9 +694,11 @@ export class Store {
       const inserted = await client.query<ConversationDbRow>(
         `INSERT INTO conversations (
           id, public_token, awb, tms_key_enc, brand, customer_name, customer_phone,
-          language, ndr_reason, ndr_attempted_at, payment_mode, cod_amount,
+          language, ndr_reason, ndr_attempted_at, payment_mode, payment_state,
+          payment_link, payment_link_sent_at, payment_confirmed_at, payment_confirmation_source,
+          payment_last_checked_at, payment_next_check_at, cod_amount,
           address_line1, address_city, address_pincode
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
         RETURNING *`,
         [
           input.id,
@@ -575,6 +712,13 @@ export class Store {
           input.ndrReason,
           input.ndrAttemptedAt,
           input.paymentMode,
+          normalizePaymentState(input.paymentState),
+          input.paymentLink,
+          input.paymentLinkSentAt,
+          input.paymentConfirmedAt,
+          input.paymentConfirmationSource,
+          input.paymentLastCheckedAt,
+          input.paymentNextCheckAt,
           input.codAmount,
           input.addressLine1,
           input.addressCity,
@@ -605,6 +749,19 @@ export class Store {
       fields.push(`${column} = $${values.length}`);
     };
     if (patch.language !== undefined) add("language", patch.language);
+    if (patch.paymentState !== undefined) add("payment_state", patch.paymentState);
+    if (patch.paymentLink !== undefined) add("payment_link", patch.paymentLink);
+    if (patch.paymentLinkSentAt !== undefined) add("payment_link_sent_at", patch.paymentLinkSentAt);
+    if (patch.paymentConfirmedAt !== undefined) add("payment_confirmed_at", patch.paymentConfirmedAt);
+    if (patch.paymentConfirmationSource !== undefined) {
+      add("payment_confirmation_source", patch.paymentConfirmationSource);
+    }
+    if (patch.paymentLastCheckedAt !== undefined) {
+      add("payment_last_checked_at", patch.paymentLastCheckedAt);
+    }
+    if (patch.paymentNextCheckAt !== undefined) {
+      add("payment_next_check_at", patch.paymentNextCheckAt);
+    }
     if (patch.status !== undefined) add("status", patch.status);
     if (patch.outcomeAction !== undefined) add("outcome_action", patch.outcomeAction);
     if (patch.pending !== undefined) add("pending", patch.pending);
@@ -699,6 +856,20 @@ export class Store {
          AND reminder_due_at IS NOT NULL
          AND reminder_due_at <= $1
        ORDER BY reminder_due_at ASC
+       LIMIT $2`,
+      [now, limit],
+    );
+    return result.rows.map((row) => row.id);
+  }
+
+  async listDuePaymentRecheckIds(now: Date, limit = 50): Promise<readonly string[]> {
+    const result = await this.#pool.query<{ id: string }>(
+      `SELECT id FROM conversations
+       WHERE status = 'payment_pending'
+         AND takeover = FALSE
+         AND payment_next_check_at IS NOT NULL
+         AND payment_next_check_at <= $1
+       ORDER BY payment_next_check_at ASC
        LIMIT $2`,
       [now, limit],
     );
@@ -987,6 +1158,7 @@ export class Store {
       rto: string;
       opted_out: string;
       closed: string;
+      payment_pending: string;
       awaiting_ops: string;
       takeover: string;
       reminders: string;
@@ -1001,6 +1173,7 @@ export class Store {
         COUNT(*) FILTER (WHERE status = 'rto')::text AS rto,
         COUNT(*) FILTER (WHERE status = 'opted_out')::text AS opted_out,
         COUNT(*) FILTER (WHERE status = 'closed')::text AS closed,
+        COUNT(*) FILTER (WHERE status = 'payment_pending')::text AS payment_pending,
         COUNT(*) FILTER (WHERE status = 'needs_ops' OR needs_ops = TRUE)::text AS awaiting_ops,
         COUNT(*) FILTER (WHERE takeover = TRUE)::text AS takeover,
         COUNT(*) FILTER (WHERE reminder_sent_at IS NOT NULL)::text AS reminders,
@@ -1019,6 +1192,7 @@ export class Store {
     const rto = Number(row?.rto ?? 0);
     const optedOut = Number(row?.opted_out ?? 0);
     const closed = Number(row?.closed ?? 0);
+    const paymentPending = Number(row?.payment_pending ?? 0);
     const awaitingOps = Number(row?.awaiting_ops ?? 0);
     const takeover = Number(row?.takeover ?? 0);
     const reminders = Number(row?.reminders ?? 0);
@@ -1091,6 +1265,7 @@ export class Store {
       rto,
       optedOut,
       closed,
+      paymentPending,
       awaitingOps,
       takeover,
       reminders,

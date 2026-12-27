@@ -27,6 +27,21 @@ import {
 } from "./errors.js";
 import type { Store } from "./store.js";
 import type { TmsClient } from "./tms.js";
+import {
+  buildVoiceTwiml,
+  verifyVoiceTwimlToken,
+  VOICE_TWIML_PATH,
+} from "./voice.js";
+import {
+  WHATSAPP_INBOUND_PATH,
+  WHATSAPP_UNMATCHED_REPLY,
+  buildWhatsAppSender,
+  buildWhatsAppTwiml,
+  buildWhatsAppWebhookUrl,
+  parseWhatsAppInbound,
+  verifyTwilioSignature,
+} from "./whatsapp.js";
+import type { WhatsAppSender } from "./whatsapp.js";
 import type { OpsViewAudience } from "./views.js";
 import { chatView, opsDetail, opsMetrics, opsSummary } from "./views.js";
 
@@ -35,6 +50,7 @@ export interface AppDeps {
   readonly store: Store;
   readonly tms: TmsClient;
   readonly conversations: ConversationService;
+  readonly whatsappSender?: WhatsAppSender | null;
   readonly logger?: boolean;
 }
 
@@ -151,6 +167,43 @@ function currentOpsUser(request: FastifyRequest): OpsUser {
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { config, store, conversations } = deps;
+  const whatsappSender =
+    deps.whatsappSender === undefined ? buildWhatsAppSender(config) : deps.whatsappSender;
+
+  const deliverOpsReplyToWhatsApp = async (
+    conversationId: string,
+    text: string,
+  ): Promise<void> => {
+    if (!config.whatsappEnabled) return;
+    const phone = await store.getWhatsAppThreadByConversation(conversationId);
+    if (phone === null) return;
+    if (whatsappSender === null) {
+      await store.addTimeline(conversationId, "whatsapp_reply_failed", {
+        code: "WHATSAPP_SENDER_NOT_CONFIGURED",
+        http_status: null,
+      });
+      return;
+    }
+    try {
+      const result = await whatsappSender.send({ toE164: phone, body: text });
+      if (result.kind === "sent") {
+        await store.addTimeline(conversationId, "whatsapp_reply_sent", {
+          message_sid: result.messageSid,
+          parts: result.parts,
+        });
+      } else {
+        await store.addTimeline(conversationId, "whatsapp_reply_failed", {
+          code: result.code,
+          http_status: result.httpStatus,
+        });
+      }
+    } catch {
+      await store.addTimeline(conversationId, "whatsapp_reply_failed", {
+        code: "WHATSAPP_SENDER_ERROR",
+        http_status: null,
+      });
+    }
+  };
   const app = Fastify({
     logger:
       deps.logger === false
@@ -320,6 +373,115 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return { ok: true, db: "ok", time: new Date().toISOString() };
   });
 
+  await app.register(async (voiceApp) => {
+    voiceApp.addContentTypeParser(
+      "application/x-www-form-urlencoded",
+      { parseAs: "string" },
+      (_request, _body, done) => {
+        done(null, {});
+      },
+    );
+    voiceApp.route({
+      method: ["GET", "POST"],
+      url: VOICE_TWIML_PATH,
+      handler: async (request, reply) => {
+        const query = request.query as { readonly token?: unknown };
+        const token = typeof query.token === "string" ? query.token : "";
+        const payload = verifyVoiceTwimlToken(token, config.appSecret);
+        if (payload === null) {
+          return reply.code(403).type("text/plain; charset=utf-8").send("Invalid voice callback");
+        }
+        return reply
+          .type("text/xml; charset=utf-8")
+          .send(buildVoiceTwiml(payload.language, payload.text));
+      },
+    });
+  });
+
+  await app.register(async (whatsappApp) => {
+    whatsappApp.addContentTypeParser(
+      "application/x-www-form-urlencoded",
+      { parseAs: "string" },
+      (_request, body, done) => {
+        done(null, body);
+      },
+    );
+    whatsappApp.post(WHATSAPP_INBOUND_PATH, async (request, reply) => {
+      const webhookUrl = buildWhatsAppWebhookUrl(config);
+      if (webhookUrl === null) {
+        return reply
+          .code(503)
+          .type("text/plain; charset=utf-8")
+          .send("WhatsApp channel is not configured");
+      }
+
+      const rawBody = typeof request.body === "string" ? request.body : "";
+      const params = new URLSearchParams(rawBody);
+      const header = request.headers["x-twilio-signature"];
+      const signature = Array.isArray(header) ? (header[0] ?? "") : (header ?? "");
+      const queryIndex = request.url.indexOf("?");
+      const signedUrl = `${webhookUrl}${queryIndex === -1 ? "" : request.url.slice(queryIndex)}`;
+      const validSignature = verifyTwilioSignature({
+        authToken: config.twilioAuthToken,
+        signature,
+        url: signedUrl,
+        params,
+      });
+      if (!validSignature) {
+        return reply
+          .code(403)
+          .type("text/plain; charset=utf-8")
+          .send("Invalid WhatsApp webhook signature");
+      }
+
+      const parsed = parseWhatsAppInbound(params);
+      if (parsed.kind === "ignored") {
+        request.log.info(
+          { reason: parsed.reason, hasMessageSid: parsed.messageSid !== null },
+          "Ignored WhatsApp webhook",
+        );
+        return reply
+          .code(200)
+          .type("text/xml; charset=utf-8")
+          .send(buildWhatsAppTwiml([]));
+      }
+
+      const conversation = await store.findActiveConversationByPhone(parsed.fromE164);
+      const claimed = await store.claimWhatsAppInbound(
+        parsed.messageSid,
+        parsed.fromE164,
+        conversation?.id ?? null,
+      );
+      if (!claimed) {
+        return reply
+          .code(200)
+          .type("text/xml; charset=utf-8")
+          .send(buildWhatsAppTwiml([]));
+      }
+
+      if (conversation === null) {
+        await store.completeWhatsAppInbound(parsed.messageSid);
+        return reply
+          .code(200)
+          .type("text/xml; charset=utf-8")
+          .send(buildWhatsAppTwiml([WHATSAPP_UNMATCHED_REPLY]));
+      }
+
+      try {
+        await store.bindWhatsAppThread(parsed.fromE164, conversation.id);
+        const outcome = await conversations.receiveMessage(conversation.id, parsed.body);
+        await store.completeWhatsAppInbound(parsed.messageSid);
+        return reply
+          .code(200)
+          .type("text/xml; charset=utf-8")
+          .send(buildWhatsAppTwiml(outcome.replies));
+      } catch (error) {
+        await store.releaseWhatsAppInbound(parsed.messageSid).catch(() => undefined);
+        throw error;
+      }
+    });
+  });
+
   // ---------- Auth ----------
   app.post("/api/auth/login", async (request, reply) => {
     const nowMs = Date.now();
@@ -444,6 +606,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         handoffDueAt: null,
         lastMessageAt: now,
       });
+      await deliverOpsReplyToWhatsApp(conversation.id, body.text);
       auditEvent(request, "conversation.takeover", `conversation:${conversation.id}`);
       return detailFor(conversation.id, user);
     },

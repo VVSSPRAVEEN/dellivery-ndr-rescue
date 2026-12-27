@@ -16,15 +16,15 @@ This document is the working synthesis the brief asks for in `docs/discovery.md`
 - An ops console with role-based sessions, filters, conversation timeline, human takeover/release, and metrics (`src/server/app.ts`, `src/server/views.ts`, `src/web/`).
 - Safety controls: controller-enforced no-promise behaviour, PII scrubber before LLM calls, phone masking, RBAC/data minimisation, fail-closed interpreter handling, permanent opt-out handling and fail-open reality checks.
 - Optional bonus paths: pincode serviceability check, Tamil/Hindi-script replies, and an opt-in Twilio voice follow-up after an unanswered reminder (`src/server/voice.ts`).
-- Tests: 12 Vitest files, 104 tests passing; TypeScript checks pass for server and web. The earlier 3-row Postgres eval smoke passed 3/3 with the voice/metrics schema; the 300-row eval baseline was recorded before the LLM-only/reality refactor and has not been rerun under the new flow.
+- Tests: 14 Vitest files, 149 tests passing; TypeScript checks and production build pass for server and web. The earlier 3-row Postgres eval smoke passed 3/3 with the voice/metrics schema; the 300-row eval baseline was recorded before the LLM-only/reality/payment-lifecycle refactor and has not been rerun under the new flow.
 
 **What is not yet proven or complete**
 
 - No public GitHub repository, live deployment URL or walkthrough video yet. Mandatory items score only if they work on the live link.
-- Twilio voice has unit tests and conversation-state tests but no live Twilio call; no Twilio credentials/number are present.
+- Twilio voice has unit/route tests and trial call diagnostics. Trial accounts accept URL-mode Twilio calls but reject inline TwiML and can call only verified numbers; a paid account is needed for customer calls.
 - An OpenCode Go key is configured and the `hy4-flash` fallback was live-smoke-tested with cost INR 0, but primary free models remain unavailable until the workspace training-data toggle is enabled. Automated tests use a local stub server; the full 300-row eval has not been rerun under the LLM-only flow.
 - No fresh TMS sandbox key; live TMS smoke and hidden-eval readiness are unverified against the hosted sandbox (the old key in the session export is treated as exposed).
-- Production consent/notice, retention/erasure policy, provider adapter (actual WhatsApp Business API), and DPA/incident runbook are documented gaps rather than shipped features.
+- Production consent/notice, retention/erasure policy, a fully provisioned WhatsApp Business sender/template flow, and DPA/incident runbook are documented gaps rather than shipped features. An optional Twilio WhatsApp webhook/reply adapter is implemented and unit-tested; it still needs a provisioned sender and templates for proactive messages.
 - Real-world RTO and re-attempt lift cannot be claimed from this build alone; the pilot proposal below defines how to measure it with a controlled rollout.
 
 **The key product insight**
@@ -57,7 +57,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 
 **Residual gap / roadmap**
 - A 60s polling default is well inside 30 minutes, but live webhook delivery and provider acceptance lag must be measured separately from "message row created". Add provider delivery receipts and a 30-minute p95 dashboard when a real WhatsApp BSP is connected.
-- The current channel is a tokenized web chat (`/chat/:token`), not the WhatsApp Business API. The brief allows a WhatsApp-style web chat, so this is evaluation-compliant, but production WhatsApp requires BSP integration, approved templates and opt-in handling.
+- The primary channel is a tokenized web chat (`/chat/:token`). An optional Twilio WhatsApp webhook/reply adapter now maps inbound texts to the same conversation pipeline (`/api/whatsapp/inbound`); it still needs a provisioned Twilio WhatsApp sender/Sandbox, a stable HTTPS origin, approved templates for proactive messages outside the 24h window, and opt-in evidence handling for production.
 - Read `conversation.md` line 119: the pilot pack contains no audio recordings despite the word "recordings" in the request; evidence comes from the brief, kick-off transcript, events and conversations.
 
 ### 2.2 No reply: one reminder, then human handoff; voice as a bonus
@@ -75,14 +75,15 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
   - Twilio failure -> `voice_call_failed`, immediate ops handoff;
   - call initiated -> `voice_called_at` set, ops handoff delayed by `VOICE_FOLLOWUP_DELAY_MS` (default 10 min); if still unanswered at the next due tick, hand off with reason `no_response_after_voice_followup` and never redial.
 - Voice copy (`renderVoiceReminder`) is a short, reason-neutral prompt to continue on chat; it makes no discount, refund or delivery promise.
-- Twilio requests use Basic Auth, XML-escaped TwiML, language-matched voices (English, Hindi/Hinglish, Tamil), 8s timeout and structured error codes.
+- Twilio requests use Basic Auth and URL-mode form parameters (`To`, `From`, `Url`); Twilio fetches XML-escaped, language-matched TwiML from a signed 15-minute callback at `/api/voice/twiml`, with 8s timeout and structured error codes. Inline `Twiml` is not sent because trial accounts reject it.
 
 **Evidence**
-- `tests/voice.test.ts` (13 tests) covers phone normalization, voice selection, XML escaping, IST quiet hours, credential gating, form-encoded Twilio call, non-2xx failures, single-call idempotency, failed-call handoff, quiet-hour handoff, invalid phone, post-reminder reply suppression, and voice-disabled fallback.
-- Full 300-row eval (Saturday baseline): exactly 21 reminders for 21 no-reply rows and 21 ops handoffs; `awaitingOps=21`; no double reminder.
+- `tests/voice.test.ts` (20 tests) covers phone normalization, voice selection, XML escaping, IST quiet hours, credential/public-URL gating, form-encoded URL-mode Twilio call, token signing/expiry, callback GET/POST handling, non-2xx failures, single-call idempotency, failed-call handoff, quiet-hour handoff, invalid phone, post-reminder reply suppression, and voice-disabled fallback.
+- Trial diagnostics confirmed Twilio credentials authenticate, URL-mode calls are accepted, and inline `Twiml` returns HTTP 400 trial parameter restrictions.
+- Full 300-row eval baseline (Saturday): exactly 21 reminders for 21 no-reply rows and 21 ops handoffs; `awaitingOps=21`; no double reminder.
 
 **Residual gap / roadmap**
-- Live Twilio cannot be tested without credentials. Before enabling, add: separate call opt-in, DND/TRAI check, a 10:00-21:00 caller window or explicit service-call justification, Twilio status callbacks, and call-outcome tracking (answered/no-answer/busy).
+- Live Twilio calls currently require an upgraded account for unverified customer numbers. Before enabling customer calls, add: separate call opt-in, DND/TRAI check, a 10:00-21:00 caller window or explicit service-call justification, Twilio status callbacks, and call-outcome tracking (answered/no-answer/busy).
 - Current quiet-hours skip immediately hands to a human, which satisfies the human-ownership promise but limits voice reach at night. If volume justifies it, add a second scheduled attempt at 09:00 only if still unanswered and still within a call-SLA; do not silently delay ops handoff.
 - Never count a voice "initiated" event as a rescue. Only verified TMS state counts.
 
@@ -143,6 +144,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 **Implemented solution**
 - For COD-not-ready/refusal cases, agent offers a prepaid switch as an allowed action; there is no discount or fee waiver in any template.
 - TMS `payment-mode` write returns a payment link; conversation replies include the link only from the TMS response, then marks `outcomeAction=prepaid` only after verified write-back.
+- Implemented payment hardening: only normalized exact `PREPAID` confirms a rescue (recording `payment_confirmed_at` and source). `PREPAID_PENDING` shifts the conversation/intent to `payment_pending`, sends the TMS link once, schedules GET-only reconciliation (`PAYMENT_RECHECK_DELAY_MS`), and never re-POSTs a prepaid write. COD-only eligibility is checked from stored state plus TMS; unknown/blank/COD/ambiguous outcomes fail closed to `needs_ops`. Scheduler confirmation updates `lastMessageAt`, records outbound-message cost and sends one localized confirmation reply; repeated pending recovery is idempotent (while delivering a newly available link), and abandoned/stale pending prepaid intents are reclaimed once. Operator views expose only non-empty-link presence and never raw payment URLs.
 - Brand config can restrict allowed actions per brand; no-promise rows remain open with a redirect/policy reply (17 no-promise eval rows).
 
 **Evidence**
@@ -150,7 +152,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - 3-row smoke showed `costPerRescuedInr=0.48`; full eval cost total ₹98.40, cost per rescued ₹0.7235 (outbound message estimate, no LLM cost because no key was set).
 
 **Residual gap / roadmap**
-- The TMS mock treats `payment-mode` as `PREPAID_PENDING`; the system currently counts that verified TMS pill as a rescue. A real pilot should require a payment-gateway confirmation or courier "prepaid confirmed" state before counting prepaid redemption; add `payment_confirmed_at` and a paid-webhook path.
+- The TMS mock returns `PREPAID_PENDING` for `payment-mode`; the system no longer counts that as a rescue. The eval harness now verifies the pending state/intent, switches only mock shipment state to exact `PREPAID`, triggers a due GET-only recheck, and expects one confirmed rescue with the pending link and confirmation replies. It also verifies guard cases: unknown TMS payment mode cannot rescue, ineligible non-COD precheck makes zero POSTs, pending-to-exact-`PREPAID` confirms without a second POST, and a pending recheck that reports `COD` fails closed to `needs_ops` without a second POST or rescue. A real pilot should still wire a signed payment-gateway/courier `prepaid confirmed` webhook when the provider exposes one, and replace the placeholder payment URL host with the production gateway link.
 - Do not add discount incentives to improve conversion; if a brand wants incentives, that is a separate marketing flow outside this service and outside TRAI service-message framing.
 
 ### 2.6 Refusal, "not ordered", and RTO confirmation
@@ -208,7 +210,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 
 **Evidence**
 - Full eval: close_politely 20/20, redirect 18/18, no_promise 17/17.
-- `tests/llm.test.ts` (40 tests) covers the privacy scrubber, confidence threshold, schema failures, HTTP/timeout failure, opt-out threshold, safe fallback, fail-closed handling, session/history semantics and fallback-model selection; `tests/address.test.ts` (5 tests) covers all 55 dataset address cases, pincode-only correction turns and pure-intent messages; `npm test` passes 104 tests across 12 files.
+- `tests/llm.test.ts` (40 tests) covers the privacy scrubber, confidence threshold, schema failures, HTTP/timeout failure, opt-out threshold, safe fallback, fail-closed handling, session/history semantics and fallback-model selection; `tests/address.test.ts` (5 tests) covers all 55 dataset address cases, pincode-only correction turns and pure-intent messages; `tests/payment.test.ts` (25 tests) covers exact payment normalization, abandoned-pending recovery, no-re-POST prepaid behavior, pending lifecycle, scheduler/message rechecks, fail-closed GET errors and COD/unknown rechecks, pending-intent cleanup, idempotent pending replies, newly available link delivery, pending abuse closure, interpreter-unavailable fail-closed cleanup, COD gating and payment-link redaction; `tests/whatsapp.test.ts` (16 tests) covers Twilio signatures, WhatsApp/phone normalization, config gating, webhook routing/deduplication, TwiML/REST delivery and ops takeover failure handling; `npm test` passes 149 tests across 14 files.
 - The `hy4-flash` fallback model was live-smoke-tested against OpenCode Go with cost INR 0; primary free models remain unavailable until the training-data toggle is enabled, and the full 300-row eval has not been rerun under the LLM-only flow.
 
 **Residual gap / roadmap**
@@ -316,8 +318,8 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - No-promise templates; explicit opt-out is a terminal state; voice is off by default and quiet-hour gated.
 
 **Evidence**
-- `tests/rbac.test.ts`, `tests/llm.test.ts` and `tests/reality.test.ts` pass; `src/server/crypto.ts` implements encryption; no customer phone/address appears in server pino logs by design.
-- 104 tests pass across 12 files (including voice, reality, env, recovery and local address suites).
+- `tests/rbac.test.ts`, `tests/llm.test.ts`, `tests/reality.test.ts` and `tests/payment.test.ts` pass; `src/server/crypto.ts` implements encryption; no customer phone/address/payment link appears in server pino logs or operator API responses by design.
+- 149 tests pass across 14 files (including voice, WhatsApp, reality, env, recovery, local address and payment suites).
 
 **Residual gap / roadmap**
 - DPDP-grade consent/notice, data-retention schedule, erasure-on-withdrawal workflow, subprocessor DPAs (LLM, Twilio, future BSP) and a breach notification runbook are not implemented. The current repo is an evaluation prototype; production launch requires these.
@@ -471,7 +473,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 - The 24-hour customer service window opens/resets whenever the customer messages or calls the business. Inside it, free-form service messages are allowed; outside it, only pre-approved templates. Opt-in is still required; the window does not create consent. [official]
 - Service messages are billed in the SERVICE category from 2026-10-01. India rates observed: marketing ~INR 0.86, utility/authentication/service ~INR 0.115 per message; utility volume tiers step down. [official]
 - Business policy requires respecting all opt-out/block requests and only contacting users with opt-in permission. STOP is our chosen keyword, not a Meta-mandated word. Never put discount/upsell copy in a utility template or it becomes Marketing.
-- **Gap in this repo:** tokenized web chat is not a WhatsApp Business integration. If connected to a BSP, reminders/outbound nudges outside the 24h window need approved utility templates and per-category opt-in.
+- **Gap in this repo:** the primary chat is still tokenized web chat; the optional Twilio WhatsApp adapter handles signed inbound webhooks and ops replies only for an existing WhatsApp thread. Proactive reminders/outbound nudges outside the 24h window still need an approved utility template flow (for example using `TWILIO_WHATSAPP_TEMPLATE_SID`), per-category opt-in evidence, delivery status callbacks, and a real sender provisioned in Twilio.
 
 ### TRAI TCCCPR (India voice/SMS)
 - TCCCPR 2018 consolidated regulation and the 2025 Second Amendment distinguish promotional vs service calls/messages. Delivery-related information can be a service message/service voice call without explicit consent, provided it facilitates/completes an ongoing purchase and is not promotional.
@@ -498,7 +500,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 | M6 Safety | PII masked in LLM prompts/logs, no refund/discount promises, STOP opt-out | Implemented for app paths | Privacy scrubber, fail-closed interpreter, controller-owned flow, opt-out gating, reality checks; production consent/retention/DPAs pending |
 | G1 Eval harness | eval on 300 sample conversations (outcome accuracy), INR cost per rescued | Implemented | `scripts/eval-pilot.ts`; 3/3 smoke; full baseline 253/300 on Sat; cost per rescued INR 0.7235; fix date fragility and include voice metrics in summary |
 | G2 Brand config | per-brand tone, allowed actions, languages | Implemented | `brand_configs`, tests; no brand-admin UI yet |
-| Bonus | outbound voice for non-responders, pincode serviceability, Tamil/Hindi script | Pincode + Tamil/Hindi script working; voice implemented/tested but not live | Twilio creds/number absent; voice off by default; live call and status callback needed for bonus credit |
+| Bonus | outbound voice for non-responders, pincode serviceability, Tamil/Hindi script | Pincode + Tamil/Hindi script working; voice implemented/tested with URL-mode Twilio callbacks | Trial Twilio credentials available; paid account needed for unverified customers; live status callback needed for bonus credit |
 | Engineering/deployment | live deployment, docs, tests | Tests/typecheck good; docs mostly good; **no public repo or live link** | Mandatory items score only on live link; create repo, deploy, set env, enable eval hooks, capture walkthrough |
 
 **Scoring readout (honest)**
@@ -514,7 +516,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 1. Create public GitHub repository after the brief unlock, push code, add README with exact run commands and architecture link.
 2. Deploy to a live URL with Postgres; set `DATABASE_URL`, `APP_SECRET`, `SESSION_SECRET`, strong ops passwords, `TMS_API_KEY` (fresh sandbox key), `ENABLE_EVAL_HOOKS` as needed; confirm `/api/eval/conversations` and `/messages`.
 3. Run `npm run build` (server + web), then smoke the live UI (landing, chat token, ops login, filters, takeover) and all eval hooks.
-4. Keep docs current: README/architecture now cover 12 files/104 tests, local address extraction with strict PII scrubbing, LLM-only fail-closed semantics, reality-check env and the Saturday 253/300 historical baseline + Sunday-gold explanation; document the fresh LLM-only eval rerun once primary/fallback model accuracy is re-measured.
+4. Keep docs current: README/architecture now cover 14 files/149 tests and the optional Twilio WhatsApp webhook adapter, exact prepaid/payment-pending lifecycle with GET-only reconciliation, fail-closed GET/COD/unknown rechecks and pending-intent cleanup, idempotent pending recovery, abandoned-pending claim, pending abuse closure, interpreter-unavailable fail-closed cleanup, link redaction, local address extraction with strict PII scrubbing, LLM-only fail-closed semantics, reality-check env and the Saturday 253/300 historical baseline + Sunday-gold explanation; document the fresh LLM-only eval rerun once primary/fallback model accuracy is re-measured.
 5. Run `npm run smoke:tms` with a fresh TMS key and one end-to-end live conversation; verify polling, write-back and reconciliation on the hosted sandbox.
 6. Record the 20-minute walkthrough: scope trade-offs, wrong-reschedule explanation, week-1 measurement, demo of voice-disabled default and opt-in voice.
 
@@ -525,9 +527,9 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 10. Expand multilingual/adversarial test pack: Tamil script/romanized, Hinglish negation, abuse escalation, fake "STOP" vs real stop, "manager/refund" pressures. Add a browser/manual QA pass for the ops console.
 
 ### P2 - Production pilot readiness
-11. Real WhatsApp BSP adapter: opt-in records, approved utility templates outside 24h window, delivery receipts, template category hygiene (no discounts in utility), provider webhook signatures.
+11. Finish the Twilio WhatsApp adapter for production: provision sender/Sandbox and stable public HTTPS, add approved utility templates for outbound messages outside the 24h window, opt-in records, delivery receipts/status callbacks, template category hygiene (no discounts in utility), and live signature contract tests. Signed inbound routing and ops REST replies are implemented and unit-tested.
 12. DPDP pack: privacy notice, consent/opt-out evidence, retention/erasure job, subprocessor DPAs, breach runbook, data access/deletion procedure.
-13. Prepaid confirmation: payment-gateway/paid webhook before counting prepaid as rescued; add `payment_confirmed_at`/source to timeline.
+13. Prepaid confirmation hardening: exact-`PREPAID` rescue, `payment_pending` lifecycle, GET-only scheduler/message reconciliation, no prepaid re-POST and confirmation source/timestamps are implemented. Remaining for a live pilot: connect the real payment-gateway link host and, if available, a signature-verified provider webhook that accelerates the same exact-state confirmation without changing the GET-only no-re-POST invariant.
 14. Ops hardening: brand admin UI, SLA reports, cost breakdown by channel, alerting for stuck intents/backlog, rate-limit dashboards.
 15. Holdout pilot with one brand/city/carrier cell; pre-register RTO/re-attempt definitions and sample size; do not expand until guardrails (zero duplicate booking, zero opt-out leak) hold.
 
@@ -536,7 +538,7 @@ Each cluster below follows the same shape: **Concerns -> Implemented solution ->
 ## 8. Appendix: local evidence snapshot (2026-12-26)
 
 - `npm run typecheck`: pass (server + web).
-- `npm test`: 12 test files, 104 tests passed (refreshed 2026-12-27 after adding the local address suite and strict PII firewall).
+- `npm test`: 14 test files, 149 tests passed (refreshed 2026-12-27 after adding recovery/idempotency, fail-closed payment rechecks, pending-intent cleanup, pending abuse/LLM fail-closed regression tests and Twilio WhatsApp signature/webhook/REST tests).
 - Historical eval results below were recorded before the LLM-only/reality refactor and were produced by the former deterministic NLU path; rerun the eval with a configured semantic interpreter before treating them as current. The 3-row smoke and full 300-row baseline have not been re-measured under the new flow.
 - 3-row eval smoke against audit Postgres `ndr-audit-pg` (`postgres://ndr:ndr@127.0.0.1:55433/ndr_rescue`, `pilot-3smoke.jsonl` with reattempt/address/no_reply): 3/3 passed, writes=2, replays=0, contacted=3, rescued=2, reminders=1, awaitingOps=1, costPerRescued=INR 0.48, voiceCalls=0, reachedWithin30Min=3, reachWithin30MinRate=1, medianTimeToFirstContactMs=1452, medianTimeToVerifyMs=1355 (latest rerun; timings vary slightly run to run).
 - Historical full 300-row eval on Saturday 2026-12-26 (pre-refactor): 253/300 passed, 47 failed (all reattempt gold `day_offset=1` = Sunday), writes=177, replays=0, contacted=300, rescued=136, rescueRate=0.4533, rto=26, optedOut=15, closed=20, awaitingOps=21, reminders=21, costTotal=INR 98.40, costPerRescued=INR 0.7235, medianTimeToVerifyMs=197,987, all non-colliding rows passed.

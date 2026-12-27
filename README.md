@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue
 
-A deployable WhatsApp-style NDR rescue agent, verified TMS write-back pipeline, and role-aware operations console.
+A deployable NDR rescue agent with tokenized web chat and optional Twilio WhatsApp messaging, verified TMS write-back pipeline, and role-aware operations console.
 
 The product turns a failed delivery (NDR) into a confirmed delivery plan: it contacts the customer in their preferred language (English, Hindi, Hinglish, Tamil), collects a reattempt / address update / prepaid conversion / RTO / opt-out, writes the change to the TMS with idempotency, and only counts a rescue after the TMS state is verified.
 
@@ -9,10 +9,12 @@ The product turns a failed delivery (NDR) into a confirmed delivery plan: it con
 - **Customer chat** — tokenized chat link, reason-aware greeting in four languages, reminder, multilingual LLM-only semantic interpretation (PII-scrubbed, fail-closed to ops), explicit confirmation before any write, and India holiday/festival/strike/weather reality checks before retry confirmation and TMS writes.
 - **TMS NDR ingestion** — paginated polling of the open/closed NDR feed with atomic per-AWB deduplication and bounded feed pages, plus admin single-AWB load and eval hooks.
 - **Verified write-back** — pre-checks current TMS state, sends an `Idempotency-Key`, claims each write intent with a 10-minute lease, reconciles uncertain outcomes against shipment state, and never marks rescued on a bare 2xx or 5xx. Due or stalled intents are retried by the scheduler with 30-second exponential backoff capped at 15 minutes.
+- **Prepaid payment safety** — only exact normalized `PREPAID` (after trim/uppercase and whitespace/hyphen-to-underscore) counts as a paid rescue. `PREPAID_PENDING` moves the conversation to `payment_pending`: the TMS payment link is sent once, the prepaid write is never re-POSTed or retried, and the scheduler rechecks shipment state with GET-only calls until exact `PREPAID` confirms or the attempt fails closed. Unknown payment modes and non-COD cases never receive a prepaid offer.
 - **Ops console** — queue filters, conversation detail (messages, timeline, TMS write-back), reply / takeover / flag / release, brand rules, and pilot loading.
-- **Metrics** — contacted, rescued/RTO/opted-out/closed, awaiting ops, rescue rate, time to first contact, reach within 30 minutes, time to verified outcome, voice follow-ups, cost and cost per rescue.
+- **Metrics** — contacted, rescued/RTO/opted-out/closed, awaiting ops, payment pending, rescue rate, time to first contact, reach within 30 minutes, time to verified outcome, voice follow-ups, cost and cost per rescue.
 - **Role-based access control** — named `agent`, `supervisor`, and `admin` accounts with server-enforced capabilities and server-side response minimisation.
-- **Optional voice follow-up** — opt-in Twilio call after an unanswered reminder, with India phone validation, language-matched TwiML, quiet hours (21:00–09:00 IST), a single-call limit and immediate ops handoff on skip/failure.
+- **Optional Twilio WhatsApp chat** — signed inbound webhook maps an Indian WhatsApp number to its active conversation, returns replies as TwiML, deduplicates retried `MessageSid`s, ignores media, and forwards ops takeover replies through the Twilio Messages API when a WhatsApp thread exists.
+- **Optional voice follow-up** — opt-in Twilio call after an unanswered reminder, with India phone validation, language-matched TwiML served from a signed HTTPS callback, quiet hours (21:00–09:00 IST), a single-call limit and immediate ops handoff on skip/failure.
 - **Pipeline map** — at-a-glance `Loaded → Greeted → Replied → Rescued` funnel plus side exits and live queues.
 - **Reliability plumbing** — per-key TMS rate limiting, retry with backoff/`Retry-After`, scheduler reminders/handoffs, background write-intent recovery, Postgres persistence with advisory-lock dedupe, structured audit logs, and query-free request logging.
 
@@ -106,7 +108,7 @@ Additional metric definitions:
 
 ## Optional Twilio voice follow-up
 
-Voice is off by default (`VOICE_CALLS_ENABLED=false`), so the mandatory flow remains "one reminder, then ops handoff". When enabled with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `TWILIO_FROM_NUMBER`, the flow is:
+Voice is off by default (`VOICE_CALLS_ENABLED=false`), so the mandatory flow remains "one reminder, then ops handoff". When enabled with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` and a public HTTPS origin (`PUBLIC_BASE_URL`, or Render's automatic `RENDER_EXTERNAL_URL`), the flow is:
 
 1. An unanswered reminder becomes due for handoff.
 2. If the phone is invalid, it is within quiet hours (default 21:00–9:00 IST), or the call fails, the customer is not called and the conversation hands off to ops immediately.
@@ -114,7 +116,21 @@ Voice is off by default (`VOICE_CALLS_ENABLED=false`), so the mandatory flow rem
 4. If the customer still has not replied when the delayed handoff is due, the conversation goes to ops with reason `no_response_after_voice_followup`; it never redials.
 5. A customer reply after the reminder, opt-out, takeover or terminal state cancels the call path.
 
-Voice is a bonus path, not a replacement for reminders or human ownership. It requires a live Twilio number and public deployment before it can be demonstrated in evaluation.
+Twilio fetches a pre-signed, 15-minute TwiML callback from `/api/voice/twiml`; the spoken text is not sent inline in the Twilio request. This matters on Twilio trial accounts, which reject inline `Twiml` and can call only verified recipient numbers. Upgrade the Twilio account before calling unverified customers; trial calls may include Twilio's trial notice.
+
+Voice is a bonus path, not a replacement for reminders or human ownership. It requires a live Twilio number, an upgraded account for customer calls, and public HTTPS deployment before it can be demonstrated in evaluation.
+
+## Optional Twilio WhatsApp chat
+
+WhatsApp is disabled when `WHATSAPP_ENABLED=false` or when `TWILIO_WHATSAPP_FROM` is blank. Setting a sender number turns it on by default; it also needs `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and a public HTTPS origin (`PUBLIC_BASE_URL`, or `RENDER_EXTERNAL_URL` on Render).
+
+1. In Twilio Console, configure the WhatsApp sender's **When a message comes in** webhook as `POST https://<PUBLIC_BASE_URL>/api/whatsapp/inbound`.
+2. For Twilio WhatsApp Sandbox testing, activate the sandbox in Console and send its join code from the destination phone first. A trial project with no sender or sandbox cannot receive WhatsApp messages; the sender value must be a real `whatsapp:+...` Twilio WhatsApp sender, not the voice caller ID.
+3. Inbound requests must carry a valid `X-Twilio-Signature`; invalid requests get `403`. Valid non-text media, oversized, malformed, or duplicate `MessageSid` requests get an empty `<Response></Response>`.
+4. A text message from a valid Indian mobile is matched to the latest active (`open`, `payment_pending`, or `needs_ops`) conversation whose phone has the same last 10 digits. Matched messages use the same LLM-only pipeline as web chat; the reply is returned inline as TwiML and the message is processed at most once via `whatsapp_inbound_messages`. Unmatched numbers get a generic prompt with no order details, and media is never sent to the LLM.
+5. When an ops user takes over and replies in the console, the reply is also sent to the phone stored in `whatsapp_threads` using `POST /2010-04-01/Accounts/{AccountSid}/Messages.json`. Delivery results are recorded as `whatsapp_reply_sent` or `whatsapp_reply_failed` timeline events without body/PII in the event detail.
+
+WhatsApp customer-service sessions expire after 24 hours. `TWILIO_WHATSAPP_TEMPLATE_SID` is reserved for a future approved template flow; this app does not initiate proactive template messages. Stop `/api/whatsapp/inbound` from hairpinning if using a separate reverse proxy, and keep the public origin stable so Twilio signatures stay valid.
 
 ## Configuration
 
@@ -125,11 +141,12 @@ Copy `.env.example` to `.env` or export variables directly.
 - NDR feed polling: `TMS_API_KEY` or comma-separated `TMS_POLL_API_KEYS`, `TMS_NDR_POLL_ENABLED` (defaults to true when a key is present), `TMS_NDR_POLL_STATUS` (`open` default; `closed` also supported), `TMS_NDR_POLL_INTERVAL_MS` (60000), `TMS_NDR_POLL_MAX_PAGES` (100).
 - Console accounts: `OPS_ADMIN_USERNAME` / `OPS_ADMIN_NAME` / `OPS_PASSWORD`; `OPS_SUPERVISOR_USERNAME` / `OPS_SUPERVISOR_NAME` / `OPS_SUPERVISOR_PASSWORD`; `OPS_AGENT_USERNAME` / `OPS_AGENT_NAME` / `OPS_AGENT_PASSWORD`. Usernames are lower-cased and must be unique.
 - Session: `SESSION_SECRET` (>= 16 chars), `COOKIE_SECURE` (`true` behind HTTPS in production), `OPS_SESSION_HOURS`.
-- Follow-up timing: `REMINDER_DELAY_MS`, `HANDOFF_DELAY_MS`, `SCHEDULER_INTERVAL_MS`, `RUN_SCHEDULER`.
+- Follow-up timing: `REMINDER_DELAY_MS`, `HANDOFF_DELAY_MS`, `SCHEDULER_INTERVAL_MS`, `RUN_SCHEDULER`, `PAYMENT_RECHECK_DELAY_MS` (default 300000, range 1000–86400000; delay before GET-only pending-payment reconciliation).
 - Cost model: `OUTBOUND_MESSAGE_COST_INR`, `LLM_COST_PER_1K_TOKENS_INR`.
 - LLM semantic interpreter (required for automated replies): `LLM_API_KEY` (empty or `LLM_ENABLED=false` disables automation and fails closed), `LLM_BASE_URL` (default `https://opencode.ai/inference/go/openai/v1`, OpenCode Go), `LLM_MODEL` (default `deepseek-v4.1-flash`; `.env.example` uses `beam-contributor`), `LLM_FALLBACK_MODEL` (optional; tried when the primary errors, times out, or returns invalid output; `.env.example` uses `hy4-flash`), `LLM_TIMEOUT_MS` (4000), `LLM_MIN_CONFIDENCE` (0.7; at least 0.8 for `opt_out`), `LLM_USER_AGENT`, `LLM_ENABLED` (defaults to true when a key is present). Any OpenAI-compatible provider works by overriding base URL and model.
 - Delivery reality checks: `REALITY_CHECK_ENABLED` (true), `REALITY_LIVE_ENABLED` (defaults to true when `EXA_API_KEY` is set), `EXA_API_KEY`, `REALITY_TIMEOUT_MS` (3500), `REALITY_CACHE_TTL_MS` (900000). A static India 2026/2027 holiday calendar is checked first; Exa news search adds strike/weather/cyclone checks and is cached per date+city for 15 minutes. Timeouts, errors, missing keys and unknown results fail open.
-- Voice follow-up (optional, disabled by default): `VOICE_CALLS_ENABLED`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `VOICE_FOLLOWUP_DELAY_MS` (600000), `VOICE_QUIET_START_HOUR` (21), `VOICE_QUIET_END_HOUR` (9), `VOICE_CALL_COST_INR` (0).
+- Voice follow-up (optional, disabled by default): `VOICE_CALLS_ENABLED`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL` (HTTPS public origin; falls back to `RENDER_EXTERNAL_URL` on Render), `VOICE_FOLLOWUP_DELAY_MS` (600000), `VOICE_QUIET_START_HOUR` (21), `VOICE_QUIET_END_HOUR` (9), `VOICE_CALL_COST_INR` (0).
+- WhatsApp chat (optional; auto-enabled when `TWILIO_WHATSAPP_FROM` is set unless `WHATSAPP_ENABLED=false`): `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` (`whatsapp:+...`), `PUBLIC_BASE_URL`, and reserved `TWILIO_WHATSAPP_TEMPLATE_SID` (not sent automatically yet).
 - Eval hooks: `ENABLE_EVAL_HOOKS` (defaults to true outside production; explicitly disabled in tests).
 
 ## API overview
@@ -138,6 +155,8 @@ Public/customer:
 
 - `GET /api/health` — database readiness.
 - `GET /api/chat/:token`, `POST /api/chat/:token/messages` — customer chat by unguessable capability token.
+- `POST /api/whatsapp/inbound` — Twilio WhatsApp webhook, authenticated by `X-Twilio-Signature`; returns TwiML.
+- `GET|POST /api/voice/twiml?token=...` — Twilio voice callback authenticated by a short-lived HMAC token; returns XML for valid tokens.
 
 Console:
 
@@ -149,6 +168,7 @@ Console:
 - `POST /api/pilot/load` `{awb,tms_api_key}` (admin; returns `409` when the AWB is already loaded).
 - Writes use a 10-minute per-intent lease; a competing worker receives a retry/in-progress result rather than sending a duplicate write.
 - The scheduler calls `reconcileDueWriteIntents` on each tick to retry due `unknown`, `failed` (including `PRECHECK_UNAVAILABLE`), `pending`, and stale `in_progress` intents. Recovery never sends a customer message; it updates the conversation status/timeline and moves unresolved failures/conflicts to `needs_ops`. Terminal conversations stop automatic retries (`CONVERSATION_TERMINAL`).
+- The scheduler also calls `reconcileDuePaymentRechecks` for `payment_pending` conversations and `payment_pending` intents. It only GETs shipment state; exact `PREPAID` confirms the conversation and intent, updates `lastMessageAt`, records outbound-message cost, and sends one localized confirmation reply; pending state schedules another check, and failed/disappeared/ambiguous state moves to `needs_ops` without another prepaid POST. A customer message during pending can also trigger the same GET-only recheck once. Abuse during pending closes the conversation and stops payment rechecks; interpreter unavailability fails closed to `needs_ops` with the recheck schedule cleared. Abandoned/stale `pending` prepaid intents are reclaimed once, while repeated pending recovery does not resend the pending reply (but delivers a link that became available later).
 - A migration re-queues legacy `PRECHECK_UNAVAILABLE` failures with `next_retry_at = NOW()` and adds the `idx_conversations_awb_normalized` expression index used by atomic dedupe, so run the normal startup migration after upgrading.
 
 Eval hooks (only when `ENABLE_EVAL_HOOKS=true`):
@@ -164,12 +184,12 @@ npm test
 npm run eval:pilot
 ```
 
-- `npm test` runs Vitest suites (12 files, 104 tests): RBAC and data minimisation in `tests/rbac.test.ts`, paginated NDR/poller deduplication in `tests/polling.test.ts`, write-back conflicts/leases/retry backoff in `tests/writeback.test.ts`, background recovery/deduplication in `tests/recovery.test.ts`, greeting recovery in `tests/greeting-recovery.test.ts`, reason-aware multilingual templates in `tests/templates.test.ts`, brand-configured language/tone enforcement in `tests/brand-config.test.ts`, `.env` loading and config parsing in `tests/env.test.ts`, local address extraction across all 55 dataset address cases plus correction and pure-intent cases in `tests/address.test.ts`, LLM-only semantic interpretation/privacy/fail-closed/session semantics in `tests/llm.test.ts` (stub HTTP server; no live LLM key needed), static-calendar/Exa reality checks, cache, fail-open and retry integration in `tests/reality.test.ts`, and Twilio voice/quiet-hour/single-call handoff behaviour in `tests/voice.test.ts`.
+- `npm test` runs Vitest suites (14 files, 149 tests): RBAC and data minimisation in `tests/rbac.test.ts`, paginated NDR/poller deduplication in `tests/polling.test.ts`, write-back conflicts/leases/retry backoff in `tests/writeback.test.ts`, prepaid/payment lifecycle, GET-only reconciliation, fail-closed GET errors and COD/unknown rechecks, pending-intent cleanup, no-re-POST/retry, COD gating, idempotent pending recovery, pending abuse/LLM fail-closed handling and link redaction in `tests/payment.test.ts` (25 tests), background recovery/deduplication in `tests/recovery.test.ts`, greeting recovery in `tests/greeting-recovery.test.ts`, reason-aware multilingual templates in `tests/templates.test.ts`, brand-configured language/tone enforcement in `tests/brand-config.test.ts`, `.env` loading and config parsing in `tests/env.test.ts`, local address extraction across all 55 dataset address cases plus correction and pure-intent cases in `tests/address.test.ts`, LLM-only semantic interpretation/privacy/fail-closed/session semantics in `tests/llm.test.ts` (stub HTTP server; no live LLM key needed), static-calendar/Exa reality checks, cache, fail-open and retry integration in `tests/reality.test.ts`, Twilio voice/callback/quiet-hour/single-call handoff behaviour in `tests/voice.test.ts`, and Twilio WhatsApp signatures, normalization, TwiML/REST delivery, webhook idempotency and routing in `tests/whatsapp.test.ts`.
 - `npm run eval:pilot` evaluates the bundled `pilot/sample_conversations.jsonl` against a simulated TMS (300 conversations). The bundled gold uses fixed `day_offset` values, and the mock TMS correctly rejects Sundays:
   - Monday–Thursday and Sunday: expected 300/300.
   - Friday: expected 250/300 (all 50 `day_offset: 2` rows land on Sunday).
   - Saturday: expected 253/300 (all 47 `day_offset: 1` rows land on Sunday).
-  The failures are a dataset-date collision, not a conversation/scheduling regression: the agent correctly refuses Sunday and asks for a valid date. Observed Saturday 2026-12-26 result: 253/300 passed, 47 failed, writes=177, replays=0, rescued=136, rescue rate 0.4533, RTO=26, opted out=15, cost total INR 98.40, cost per rescued INR 0.7235. Override the dataset with `PILOT_DATA_PATH`; a 3-row smoke can be run with a small JSONL subset.
+  The failures are a dataset-date collision, not a conversation/scheduling regression: the agent correctly refuses Sunday and asks for a valid date. Observed Saturday 2026-12-26 result: 253/300 passed, 47 failed, writes=177, replays=0, rescued=136, rescue rate 0.4533, RTO=26, opted out=15, cost total INR 98.40, cost per rescued INR 0.7235. Override the dataset with `PILOT_DATA_PATH`; a 3-row smoke can be run with a small JSONL subset. The payment-enabled mock returns `PREPAID_PENDING` on the prepaid write; for prepaid gold rows the harness verifies `payment_pending`, flips only mock shipment state to exact `PREPAID`, runs a due GET-only recheck, and expects confirmed status/intent plus the pending link and confirmation replies. It also runs payment guard scenarios: an unknown TMS payment mode cannot rescue, an ineligible non-COD precheck makes zero POSTs, pending-to-exact-`PREPAID` confirms via GET-only recheck without a second POST, and a pending recheck that reports `COD` fails closed to `needs_ops` with no second POST or rescue.
 - `npm run smoke:tms` is available for a live sandbox key (`TMS_API_KEY`, optional `SMOKE_AWB`); it performs read-only checks against `/v1/ndr`, `/v1/shipments/{awb}`, and optionally `/v1/pincodes/{pincode}`.
 
 ## TMS safety and data handling
@@ -179,6 +199,8 @@ npm run eval:pilot
 - Customer phone numbers are masked in ops views and logs; customer message text and addresses are not written to server logs. Request logging strips query strings, and unexpected error logs record only the error name.
 - TMS requests are rate-limited per key, retried on `429`/`5xx`/network failures, and NDR reads follow `next_page` instead of assuming 50 records is the whole feed. The optional poller creates one conversation per unseen AWB and skips existing AWBs on every run.
 - Writes are guarded by idempotency keys, pre-write state checks, state verification/reconciliation, and retry for `429`/`5xx`/network failures.
+- Prepaid writes are the one exception to write retry: after prechecking stored COD eligibility and TMS COD-only state, the prepaid intent is issued once with no retry and is accepted as rescued only when a response or subsequent GET proves exact normalized `PREPAID`. `PREPAID_PENDING` never rescues; it parks the conversation/intent in `payment_pending` with a GET-only recheck and never re-POSTs. `COD`, blank, unknown, payment-link-only, and unverified responses fail closed to `needs_ops`. The pending-recheck scheduler is configured by `PAYMENT_RECHECK_DELAY_MS`.
+- Operator intent views expose only `paymentLinkPresent` (true only for a non-empty string link) and never the raw payment URL; payment links, UPI IDs, phone numbers, addresses and customer names are also scrubbed before any LLM call.
 - Poller, pilot, and manual ingestion deduplicate with a transaction-scoped Postgres advisory lock plus `UPPER(BTRIM(awb))` lookup/insertion, so concurrent workers cannot create two conversations for the same normalized AWB. Eval ingestion bypasses dedupe to support repeat evaluations.
 - Write-back intents are claimed atomically with a 10-minute lease and verified before confirmation. Due/stale intents are reconciled by the scheduler without outbound customer messages; failures and conflicts are recorded for ops, and terminal conversations stop retries (`CONVERSATION_TERMINAL`).
 - A TMS `409` is reconciled against current shipment state: matching desired state is confirmed, while a genuine conflict is recorded as `conflict` (not `failed`) with the competing next attempt when available. `409` responses are not retried.
